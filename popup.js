@@ -368,7 +368,7 @@ function renderQr() {
   // Payments are processed within 5 minutes; press refresh to update the status, or contact the fanpage
   const hint = document.createElement('div');
   hint.className = 'qr-hint';
-  hint.append('Thông tin sẽ được xử lý trong vòng 5 phút. Hãy nhấn nút làm mới để cập nhật và kiểm tra trạng thái, hoặc liên hệ fanpage: ');
+  hint.append('Thông tin sẽ được xử lý ngay lập tức. Hãy nhấn nút làm mới để cập nhật và kiểm tra trạng thái, nếu quá 5 phút hãy liên hệ fanpage: ');
   const a = document.createElement('a');
   a.href = 'https://www.facebook.com/people/AI-Image-Translate/61596497217359/';
   a.target = '_blank';

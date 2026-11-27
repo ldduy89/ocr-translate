@@ -106,7 +106,7 @@ const Account = (() => {
       throw new Error('Bạn đã hết lượt dịch. Vui lòng mua thêm lượt để tiếp tục.');
     }
     if (!acc.user.gemini_key) {
-      throw new Error('Tài khoản đang được chuẩn bị key Gemini. Thử lại sau vài giây; nếu vẫn lỗi, liên hệ người quản trị.');
+      throw new Error('Tài khoản đang được chuẩn bị khóa từ máy chủ. Thử lại sau vài giây; nếu vẫn lỗi, liên hệ người quản trị.');
     }
     return acc;
   }

@@ -117,7 +117,7 @@ const TARGET_NAMES = {
 // Gemini key comes from the account (issued by the server). Account.require() already refreshed the info before translating.
 async function getGeminiKey() {
   const key = await Account.geminiKey();
-  if (!key) throw new Error('Chưa có key Gemini. Hãy đăng nhập trong side panel.');
+  if (!key) throw new Error('Chưa có khóa từ máy chủ. Hãy đăng nhập trong side panel.');
   return key;
 }
 
@@ -193,7 +193,7 @@ async function geminiRotate(apiKey, body, parse) {
       await new Promise((r) => setTimeout(r, CYCLE_WAIT_MS));
     }
   }
-  throw new Error('Tất cả mô hình Gemini đều lỗi: ' + errors.slice(-3).join(' | '));
+  throw new Error('Máy chủ đang lỗi, không xử lý được yêu cầu: ' + errors.slice(-3).join(' | '));
 }
 
 function parseJsonText(text, model) {
@@ -1386,7 +1386,7 @@ async function geminiImageBlocks(tabId, srcUrl, targetLang) {
   const blob = await loadImageBlob(tabId, srcUrl);
   const mime = (blob.type || 'image/png').split(';')[0];
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
-    throw new Error(`Gemini không hỗ trợ định dạng ${mime}`);
+    throw new Error(`Máy chủ không hỗ trợ định dạng ${mime}`);
   }
   return geminiImageItems(blob, mime, key, targetLang);
 }
@@ -1428,7 +1428,7 @@ async function runImageViewer(tabId, srcUrl, quiet = false) {
     if (!items.length) {
       stat.noText = blocks.length === 0; // model found no text; blocks returned but none drawable is counted separately
       await markState(tabId, 'noText', srcUrl); // side panel: lock an image that has no text
-      throw new Error('Gemini không tìm thấy chữ trong ảnh.');
+      throw new Error('Máy chủ không tìm thấy chữ trong ảnh.');
     }
 
     notify(tabId, { type: 'OVERLAY_IMAGE', srcUrl, width, height, items });
