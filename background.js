@@ -221,9 +221,16 @@ For each block return:
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
 - "lines": the number of text lines of the ORIGINAL block as printed (count columns if the text is vertical).
 - "vertical": true if the original text runs top-to-bottom in columns, otherwise false.
-- "font_size": the em size of the original text (height of one character line) in the same 0-1000 units as the image height. For example, on an image 1000 px tall, text with 25 px characters is 25. Estimate from the glyph size, not the bubble.
+- "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
+- "fillColor": Exact HEX color code of the original text (e.g., "#000000").
+- "strokeColor": HEX color code of the text outline/stroke if present, default "#fefefe".
+- "addBackgroundColor": Sample the EXACT HEX background color inside the speech bubble/behind the text (e.g., "#d9d9d9" if the bubble is light gray, "#ffffff" ONLY if truly pure white).
+- "addFontBackground": true if the text sits on a complex background requiring a text background fill, otherwise false.
+- "addFontBorder": true if the original text has a noticeable outline/stroke, otherwise false.
+- "angle": Skew/tilt angle of the text block in degrees, default 0.
+- "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
-Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","lines":1,"font_size":30,"vertical":false}]}`;
+Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","lines":1,"font":"30px WildWords","fillColor":"#000000","strokeColor":"#fefefe","addBackgroundColor":"#ffffff","addFontBackground":false,"addFontBorder":false,"angle":0,"rotation":0,"vertical":false}]}`;
 
   const body = JSON.stringify({
     contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: base64 } }] }],
@@ -289,6 +296,11 @@ function linePitch(b, raw) {
 
 // Convert Gemini's font_size (0-1000 scale of image height) to px. Return null if the value is unreasonable.
 function fontPxFrom(b, H) {
+  const fm = /([\d.]+)\s*px/i.exec(String(b.font || ''));
+  if (fm) { // "32px WildWords": already px of the image
+    const px = Number(fm[1]);
+    return Number.isFinite(px) && px >= 5 && px <= H ? px : null;
+  }
   const f = Number(b.font_size);
   if (!Number.isFinite(f) || f < 5 || f > 400) return null;
   return (f / 1000) * H;
@@ -497,6 +509,7 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   return {
     box, conf: 100, original: b.original || '', translated: b.translated, bg, raw,
     fromBubble, shape: ellipse ? 'ellipse' : 'rect',
+    fillColor: /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : null,
     linePx: linePitch(b, ink || box),
     // Gemini's font_size is relative to the height of the image piece being sent (for a tall image, the piece, not the whole image)
     fontPx: fontPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H),
@@ -711,9 +724,16 @@ For each block return:
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
 - "lines": the number of text lines of the ORIGINAL block as printed (count columns if the text is vertical).
 - "vertical": true if the original text runs top-to-bottom in columns, otherwise false.
-- "font_size": the em size of the original text (height of one character line) in the same 0-1000 units as the image height. For example, on an image 1000 px tall, text with 25 px characters is 25. Estimate from the glyph size, not the bubble.
+- "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
+- "fillColor": Exact HEX color code of the original text (e.g., "#000000").
+- "strokeColor": HEX color code of the text outline/stroke if present, default "#fefefe".
+- "addBackgroundColor": Sample the EXACT HEX background color inside the speech bubble/behind the text (e.g., "#d9d9d9" if the bubble is light gray, "#ffffff" ONLY if truly pure white).
+- "addFontBackground": true if the text sits on a complex background requiring a text background fill, otherwise false.
+- "addFontBorder": true if the original text has a noticeable outline/stroke, otherwise false.
+- "angle": Skew/tilt angle of the text block in degrees, default 0.
+- "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all. Never mix blocks between images.
-Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","lines":1,"font_size":30,"vertical":false}]}]}
+Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","lines":1,"font":"30px WildWords","fillColor":"#000000","strokeColor":"#fefefe","addBackgroundColor":"#ffffff","addFontBackground":false,"addFontBorder":false,"angle":0,"rotation":0,"vertical":false}]}]}
 Use the same index number as the "Image N" label. Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific image shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks. This keeps every block attached to the right image.
 Many consecutive images may contain no text at all (just artwork or empty space): that is normal. Return an empty "blocks" array for them. NEVER move text from one image to another to fill a gap, and never shift blocks to the previous or next image. A block belongs only to the image where its text is actually printed, and its boxes are relative to that image.`;
@@ -1225,9 +1245,16 @@ For each block return:
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
 - "lines": the number of text lines of the ORIGINAL block as printed (count columns if the text is vertical).
 - "vertical": true if the original text runs top-to-bottom in columns, otherwise false.
-- "font_size": the em size of the original text (height of one character line) in the same 0-1000 units as the piece height. For example, on a piece 1000 px tall, text with 25 px characters is 25. Estimate from the glyph size, not the bubble.
+- "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
+- "fillColor": Exact HEX color code of the original text (e.g., "#000000").
+- "strokeColor": HEX color code of the text outline/stroke if present, default "#fefefe".
+- "addBackgroundColor": Sample the EXACT HEX background color inside the speech bubble/behind the text (e.g., "#d9d9d9" if the bubble is light gray, "#ffffff" ONLY if truly pure white).
+- "addFontBackground": true if the text sits on a complex background requiring a text background fill, otherwise false.
+- "addFontBorder": true if the original text has a noticeable outline/stroke, otherwise false.
+- "angle": Skew/tilt angle of the text block in degrees, default 0.
+- "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
-Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","lines":1,"font_size":30,"vertical":false}]}]}
+Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","lines":1,"font":"30px WildWords","fillColor":"#000000","strokeColor":"#fefefe","addBackgroundColor":"#ffffff","addFontBackground":false,"addFontBorder":false,"angle":0,"rotation":0,"vertical":false}]}]}
 Use the same number as the "Image N" label, as a number (for example 7). Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific piece shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks.
 Many pieces may contain no text at all (just artwork or empty space): that is normal. Return an empty "blocks" array for them. NEVER move text from one piece to another to fill a gap. A block belongs only to the piece where its text is actually printed, and its boxes are relative to that piece.`;

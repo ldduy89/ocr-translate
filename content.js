@@ -1087,7 +1087,7 @@
       div.addEventListener('dblclick', (e) => startTextEdit(e, entry, idx));
       // Original font size from Gemini as a cap (never larger than the original text); if absent, use the measured line spacing
       const cap = it.fontPx ? it.fontPx * sy : it.linePx ? it.linePx * sy * FONT_CAP : 0;
-      div.dataset.defColor = it.bg.dark ? '#ffffff' : '#000000';
+      div.dataset.defColor = it.fillColor || (it.bg.dark ? '#ffffff' : '#000000'); // Gemini's letter colour when given
       div.dataset.defShape = it.shape === 'ellipse' ? 'ellipse' : 'rect';
       styleBox(div, entry.boxStyles && entry.boxStyles[idx]);
       const text = entry.textOverrides && entry.textOverrides[idx] != null ? entry.textOverrides[idx] : it.translated;
