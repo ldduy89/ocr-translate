@@ -270,16 +270,6 @@
   const MIN_FONT = 9; // hard floor: below this size the text is unreadable
 
   // maxSize: maximum font size based on the original text in the image (may be absent)
-  // Outline around the letters: a ring of text shadows, offsets in em so it scales with the font size
-  function ringShadow(color) {
-    const r = 0.06, parts = [];
-    for (let i = 0; i < 16; i++) {
-      const a = (i * Math.PI) / 8;
-      parts.push(`${(Math.cos(a) * r).toFixed(3)}em ${(Math.sin(a) * r).toFixed(3)}em 0 ${color}`);
-    }
-    return parts.join(',');
-  }
-
   // Width and height the wrapped text needs at the size already set on the div
   function measureNeed(div, text, size, w) {
     if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
@@ -1093,7 +1083,7 @@
         width: w + 'px',
         height: h + 'px',
         background: `rgb(${it.bg.r},${it.bg.g},${it.bg.b})`,
-        color: it.fillColor || '#000000', // text colour from Gemini
+        color: it.bg.dark ? '#fff' : '#000', // text colour follows the sampled background
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -1113,12 +1103,15 @@
       div.addEventListener('dblclick', (e) => startTextEdit(e, entry, idx));
       // Original font size from Gemini as a cap (never larger than the original text); if absent, use the measured line spacing
       const cap = MAX_FONT_PX * sy; // on screen; the size is found by fitting the text into the bubble
-      div.dataset.defColor = it.fillColor || '#000000'; // text colour from Gemini
+      div.dataset.defColor = it.bg.dark ? '#ffffff' : '#000000';
       div.dataset.defShape = it.shape === 'ellipse' ? 'ellipse' : 'rect';
       styleBox(div, entry.boxStyles && entry.boxStyles[idx]);
-      if (it.fontBorder) { // addFontBorder: outline in strokeColor (also used when the image is saved)
-        div.dataset.outline = it.fontBorder;
-        div.style.textShadow = ringShadow(it.fontBorder);
+      // Rotation and tilt from Gemini, turned around the centre of the box
+      const rot = Number(it.rotation) || 0, skew = Number(it.angle) || 0;
+      if (rot || skew) {
+        div.style.transform = `rotate(${rot}deg) skewX(${skew}deg)`;
+        div.dataset.rotation = String(rot);
+        div.dataset.skew = String(skew);
       }
       const text = entry.textOverrides && entry.textOverrides[idx] != null ? entry.textOverrides[idx] : it.translated;
       fitText(div, text, tw, th, cap);
@@ -1549,6 +1542,15 @@
     const w = parseFloat(box.style.width) * k, h = parseFloat(box.style.height) * k;
     const fs = parseFloat(box.style.fontSize) * k;
     ctx.save();
+    // Same turn as on the page: rotate, then tilt, around the centre of the box
+    const rot = parseFloat(box.dataset.rotation) || 0, skew = parseFloat(box.dataset.skew) || 0;
+    if (rot || skew) {
+      const cx = x + w / 2, cy = y + h / 2;
+      ctx.translate(cx, cy);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.transform(1, 0, Math.tan((skew * Math.PI) / 180), 1, 0, 0);
+      ctx.translate(-cx, -cy);
+    }
     ctx.fillStyle = box.style.backgroundColor || '#fff';
     ctx.beginPath();
     if (box.style.borderRadius === '50%') {
@@ -1565,16 +1567,7 @@
     const lines = box.textContent.split('\n');
     const lh = fs * LINE_H;
     const startY = y + h / 2 - ((lines.length - 1) * lh) / 2;
-    lines.forEach((ln, i) => {
-      const yy = startY + i * lh;
-      if (box.dataset.outline) { // same thickness as the on-page ring (0.06em outside the letters)
-        ctx.lineWidth = 0.12 * fs;
-        ctx.lineJoin = 'round';
-        ctx.strokeStyle = box.dataset.outline;
-        ctx.strokeText(ln, x + w / 2, yy);
-      }
-      ctx.fillText(ln, x + w / 2, yy);
-    });
+    lines.forEach((ln, i) => ctx.fillText(ln, x + w / 2, startY + i * lh));
     ctx.restore();
   }
 
