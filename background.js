@@ -488,6 +488,12 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
     bg = r.bg;
     box = { x0: r.box.x0, x1: r.box.x1, y0: Math.max(y0lim, r.box.y0), y1: Math.min(y1lim, r.box.y1) };
   }
+  // Colours come from Gemini: addBackgroundColor is the box background (used for the ink check too)
+  if (/^#[0-9a-f]{6}$/i.test(b.addBackgroundColor || '')) {
+    const n = parseInt(b.addBackgroundColor.slice(1), 16);
+    bg = { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+    bg.dark = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) < 128;
+  }
   // Text area is almost empty (no text strokes): the block was wrongly assigned to this image -> discard
   let ink = inkBounds(data, W, raw, bg);
   // Text box has no strokes but the bubble does: Gemini placed the text box off target, so use the whole bubble
@@ -510,6 +516,8 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
     box, conf: 100, original: b.original || '', translated: b.translated, bg, raw,
     fromBubble, shape: ellipse ? 'ellipse' : 'rect',
     fillColor: /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : null,
+    // addFontBorder: draw the letters with an outline in strokeColor
+    fontBorder: b.addFontBorder === true ? (/^#[0-9a-f]{6}$/i.test(b.strokeColor || '') ? b.strokeColor : '#fefefe') : null,
     linePx: linePitch(b, ink || box),
     // Gemini's font_size is relative to the height of the image piece being sent (for a tall image, the piece, not the whole image)
     fontPx: fontPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H),
@@ -620,13 +628,14 @@ function itemsFromBlocks(blocks, bitmap, strict) {
     let raw = toRect(textNb);
     const bubbleR = sanitizeBubble(bubbleNb ? toRect(bubbleNb) : null, H, b);
     if (isEdgeSliver(raw, H)) {
-      if (!bubbleR) { console.warn('[OCR] bỏ khối: text_box và bong bóng đều sát mép', { original: b.original, raw }); continue; }
+      if (!bubbleR) { console.warn('[OCR] text_box sát mép, giữ nguyên khung', { original: b.original, raw }); }
       console.warn('[OCR] text_box sát mép, dùng bong bóng', { original: b.original, raw, bubble: bubbleR });
       raw = bubbleR;
     }
     if (raw.x1 - raw.x0 < 4 || raw.y1 - raw.y0 < 4) {
-      console.warn('[OCR] bỏ khối: text_box nhỏ hơn 4px', { original: b.original, raw, W, H });
-      continue;
+      // keep the block: a tiny box is padded to 4px around its centre
+      const cx = (raw.x0 + raw.x1) / 2, cy = (raw.y0 + raw.y1) / 2;
+      raw = { x0: cx - 2, x1: cx + 2, y0: cy - 2, y1: cy + 2 };
     }
     const it = buildItem(b, raw, bubbleR, data, W, H, null, strict);
     if (it) items.push(it);
@@ -1030,10 +1039,50 @@ const TALL_LIMIT = 4000; // only tall images taller than this are cut
 const TILE_MAX = 4000;   // each piece is at most TILE_MAX px; add one piece for every additional TILE_MAX px
 const CUT_SEARCH = 600;  // search for the cut line within +-600px of the midpoint
 
+// Row ranges [y0, y1] covered by white speech bubbles: large bright blobs that do not touch the left or right edge
+// (white artwork usually does). A cut inside one of these ranges would go through a bubble.
+function bubbleRowRanges(img, W, H) {
+  const S = 2, gw = Math.floor(W / S), gh = Math.floor(H / S);
+  const bright = new Uint8Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const o = ((gy * S) * W + gx * S) * 4;
+      if (0.299 * img[o] + 0.587 * img[o + 1] + 0.114 * img[o + 2] > 200) bright[gy * gw + gx] = 1;
+    }
+  }
+  const seen = new Uint8Array(gw * gh);
+  const ranges = [];
+  const stack = [];
+  for (let s0 = 0; s0 < bright.length; s0++) {
+    if (!bright[s0] || seen[s0]) continue;
+    let area = 0, minY = gh, maxY = -1, touchesEdge = false;
+    seen[s0] = 1;
+    stack.push(s0);
+    while (stack.length) {
+      const i = stack.pop();
+      area++;
+      const x = i % gw, y = (i - x) / gw;
+      if (x === 0 || x === gw - 1) touchesEdge = true;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      const nb = [];
+      if (x > 0) nb.push(i - 1);
+      if (x < gw - 1) nb.push(i + 1);
+      if (y > 0) nb.push(i - gw);
+      if (y < gh - 1) nb.push(i + gw);
+      for (const j of nb) {
+        if (bright[j] && !seen[j]) { seen[j] = 1; stack.push(j); }
+      }
+    }
+    if (!touchesEdge && area >= 300) ranges.push([minY * S - 20, maxY * S + S + 20]);
+  }
+  return ranges;
+}
+
 // Find a safe cut line in [lo, hi], preferring a row near `target`: a uniform-color gap between boxes,
 // with no text strokes or bubble edges crossing it. Score a band of 7 rows around the cut line
 // to avoid cutting right at the edge of text or a bubble.
-function findCutRow(img, W, lo, hi, target) {
+function findCutRow(img, W, lo, hi, target, bubbles = []) {
   const H = img.length / (W * 4);
   const lum = (x, y) => {
     const o = (y * W + x) * 4;
@@ -1076,6 +1125,7 @@ function findCutRow(img, W, lo, hi, target) {
     for (let k = -10; k <= 10; k++) if (isMixed(y + k)) return true;
     return false;
   };
+  const inBubble = (y) => bubbles.some(([a, b]) => y >= a && y <= b);
   let best = Math.min(hi, Math.max(lo, target));
   let bestScore = Infinity;
   let bestDist = Infinity;
@@ -1083,6 +1133,7 @@ function findCutRow(img, W, lo, hi, target) {
     let sc = 0;
     for (let k = -3; k <= 3; k++) sc += rs(y + k);
     if (bandMixed(y)) sc += BUBBLE_PENALTY;
+    if (inBubble(y)) sc += BUBBLE_PENALTY * 100; // never inside a bubble, even when every row in range is mixed
     const dist = Math.abs(y - target);
     if (sc < bestScore || (sc === bestScore && dist < bestDist)) {
       bestScore = sc;
@@ -1090,7 +1141,7 @@ function findCutRow(img, W, lo, hi, target) {
       best = y;
     }
   }
-  return { y: best, mixed: bandMixed(best) };
+  return { y: best, mixed: bandMixed(best) || inBubble(best) };
 }
 
 // Cut one image into JPEG pieces. Keep only the compressed pieces; the full-image pixels are released right after cutting.
@@ -1106,6 +1157,7 @@ async function cutToTiles(blob, mime) {
   full.getContext('2d', { willReadFrequently: true }).drawImage(bitmap, 0, 0);
   bitmap.close();
   const img = full.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  const bubbles = bubbleRowRanges(img, W, H);
   // Number of pieces: add one piece for every TILE_MAX px (each piece is always <= TILE_MAX)
   const n = Math.floor(H / TILE_MAX) + 1;
   const cuts = [0];
@@ -1115,12 +1167,12 @@ async function cutToTiles(blob, mime) {
     // The current piece <= TILE_MAX, and the remainder can still be split into (n - i) pieces <= TILE_MAX
     const lo = Math.max(prev + 1, target - CUT_SEARCH, H - (n - i) * TILE_MAX);
     const hi = Math.min(H - 1, target + CUT_SEARCH, prev + TILE_MAX);
-    let r = findCutRow(img, W, Math.min(lo, hi), hi, target);
+    let r = findCutRow(img, W, Math.min(lo, hi), hi, target, bubbles);
     if (r.mixed) {
       // Nothing free near the midpoint: search the whole range that still keeps every piece <= TILE_MAX
       const wlo = Math.max(prev + 1, H - (n - i) * TILE_MAX);
       const whi = Math.min(H - 1, prev + TILE_MAX);
-      const r2 = findCutRow(img, W, Math.min(wlo, whi), whi, target);
+      const r2 = findCutRow(img, W, Math.min(wlo, whi), whi, target, bubbles);
       if (!r2.mixed) r = r2;
       else console.warn(`[CUT] không có dòng cắt nào tránh được bong bóng (khoảng ${wlo}..${whi}), cắt tại ${r.y}`);
     }
@@ -1161,13 +1213,14 @@ async function itemsFromTileLocal(blocks, tile, W) {
     let raw = toRect(textNb);
     const bubbleR = sanitizeBubble(bubbleNb ? toRect(bubbleNb) : null, H, b);
     if (isEdgeSliver(raw, H)) {
-      if (!bubbleR) { console.warn('[OCR] bỏ khối: text_box và bong bóng đều sát mép đoạn', { original: b.original, raw }); continue; }
+      if (!bubbleR) { console.warn('[OCR] text_box sát mép đoạn, giữ nguyên khung', { original: b.original, raw }); }
       console.warn('[OCR] text_box sát mép đoạn, dùng bong bóng', { original: b.original, raw, bubble: bubbleR });
       raw = bubbleR;
     }
     if (raw.x1 - raw.x0 < 4 || raw.y1 - raw.y0 < 4) {
-      console.warn('[OCR] bỏ khối: khung chữ quá nhỏ', { original: b.original, raw });
-      continue;
+      // keep the block: a tiny box is padded to 4px around its centre
+      const cx = (raw.x0 + raw.x1) / 2, cy = (raw.y0 + raw.y1) / 2;
+      raw = { x0: cx - 2, x1: cx + 2, y0: cy - 2, y1: cy + 2 };
     }
     const it = buildItem(b, raw, bubbleR, data, W, H, { y0: 0, y1: H }, false);
     if (!it) {

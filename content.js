@@ -265,17 +265,43 @@
 
   // Font size of the translation relative to the original line spacing (adjust if the translated text looks bigger or smaller than the original)
   const FONT_CAP = 0.8;
+  const MAX_FONT_PX = 40; // the font size is set by the bubble (text is shrunk to fit), never above this (image px)
   const LINE_H = 1.1; // line spacing; leaves room for Vietnamese diacritics so they are not clipped
   const MIN_FONT = 9; // hard floor: below this size the text is unreadable
 
   // maxSize: maximum font size based on the original text in the image (may be absent)
-  function fitText(div, text, w, h, maxSize) {
+  // Outline around the letters: a ring of text shadows, offsets in em so it scales with the font size
+  function ringShadow(color) {
+    const r = 0.06, parts = [];
+    for (let i = 0; i < 16; i++) {
+      const a = (i * Math.PI) / 8;
+      parts.push(`${(Math.cos(a) * r).toFixed(3)}em ${(Math.sin(a) * r).toFixed(3)}em 0 ${color}`);
+    }
+    return parts.join(',');
+  }
+
+  // Width and height the wrapped text needs at the size already set on the div
+  function measureNeed(div, text, size, w) {
+    if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
+    measureCtx.font = `${div.style.fontStyle} ${div.style.fontWeight} ${size}px ${div.style.fontFamily}`;
+    const lines = wrapWords(text, w);
+    let maxW = 0;
+    for (const l of lines) maxW = Math.max(maxW, measureCtx.measureText(l).width);
+    return { w: maxW, h: lines.length * size * LINE_H };
+  }
+
+  // exact = true: use maxSize (Gemini's font size, already in px on screen) as is, without shrinking to fit
+  function fitText(div, text, w, h, maxSize, exact = false) {
     if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
     let size = Math.max(MIN_FONT, Math.floor(h * 0.8));
     if (maxSize) size = Math.max(MIN_FONT, Math.min(size, Math.floor(maxSize)));
     let lines = [];
     let fitted = false;
-    for (; size >= MIN_FONT; size--) {
+    if (exact && maxSize) {
+      size = Math.max(1, Math.round(maxSize));
+      fitted = true;
+    }
+    for (; !fitted && size >= MIN_FONT; size--) {
       measureCtx.font = `${div.style.fontStyle} ${div.style.fontWeight} ${size}px ${div.style.fontFamily}`;
       lines = wrapWords(text, w);
       const fitsHeight = lines.length * size * LINE_H <= h + 1;
@@ -1067,7 +1093,7 @@
         width: w + 'px',
         height: h + 'px',
         background: `rgb(${it.bg.r},${it.bg.g},${it.bg.b})`,
-        color: it.bg.dark ? '#fff' : '#000',
+        color: it.fillColor || '#000000', // text colour from Gemini
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -1086,12 +1112,43 @@
       div.addEventListener('pointerdown', (e) => onBoxPointerDown(e, entry, idx));
       div.addEventListener('dblclick', (e) => startTextEdit(e, entry, idx));
       // Original font size from Gemini as a cap (never larger than the original text); if absent, use the measured line spacing
-      const cap = it.fontPx ? it.fontPx * sy : it.linePx ? it.linePx * sy * FONT_CAP : 0;
-      div.dataset.defColor = it.fillColor || (it.bg.dark ? '#ffffff' : '#000000'); // Gemini's letter colour when given
+      const cap = MAX_FONT_PX * sy; // on screen; the size is found by fitting the text into the bubble
+      div.dataset.defColor = it.fillColor || '#000000'; // text colour from Gemini
       div.dataset.defShape = it.shape === 'ellipse' ? 'ellipse' : 'rect';
       styleBox(div, entry.boxStyles && entry.boxStyles[idx]);
+      if (it.fontBorder) { // addFontBorder: outline in strokeColor (also used when the image is saved)
+        div.dataset.outline = it.fontBorder;
+        div.style.textShadow = ringShadow(it.fontBorder);
+      }
       const text = entry.textOverrides && entry.textOverrides[idx] != null ? entry.textOverrides[idx] : it.translated;
       fitText(div, text, tw, th, cap);
+      // Check the real rendering, not only the measurement (fonts, diacritics and line height can differ):
+      // while the text is larger than the box, step the size down
+      const textRect = () => {
+        const r = document.createRange();
+        r.selectNodeContents(div);
+        return r.getBoundingClientRect();
+      };
+      for (let g = 0; g < 80; g++) {
+        const t = textRect();
+        if (t.height <= th + 1 && t.width <= tw + 1) break;
+        const cur = parseFloat(div.style.fontSize);
+        if (!(cur > MIN_FONT)) break;
+        div.style.fontSize = cur - 1 + 'px';
+      }
+      // Text smaller than the box (the size cap was reached): shrink the box around its centre to fit the text (never grows; not when the user resized it)
+      if (!ov) {
+        const t = textRect();
+        const nw = Math.min(w, t.width + 2 * mx + 2);
+        const nh = Math.min(h, t.height + 2 * my + 2);
+        if (nw < w - 1 || nh < h - 1) {
+          const cx = x + w / 2, cy = y + h / 2;
+          div.style.left = cx - nw / 2 + 'px';
+          div.style.top = cy - nh / 2 + 'px';
+          div.style.width = nw + 'px';
+          div.style.height = nh + 'px';
+        }
+      }
     }
   }
 
@@ -1508,7 +1565,16 @@
     const lines = box.textContent.split('\n');
     const lh = fs * LINE_H;
     const startY = y + h / 2 - ((lines.length - 1) * lh) / 2;
-    lines.forEach((ln, i) => ctx.fillText(ln, x + w / 2, startY + i * lh));
+    lines.forEach((ln, i) => {
+      const yy = startY + i * lh;
+      if (box.dataset.outline) { // same thickness as the on-page ring (0.06em outside the letters)
+        ctx.lineWidth = 0.12 * fs;
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = box.dataset.outline;
+        ctx.strokeText(ln, x + w / 2, yy);
+      }
+      ctx.fillText(ln, x + w / 2, yy);
+    });
     ctx.restore();
   }
 
