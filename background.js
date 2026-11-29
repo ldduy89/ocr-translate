@@ -549,6 +549,24 @@ function nudgeOverlaps(items, W, H) {
 
 // Build one item from a Gemini block. raw = text box; bubble = bubble box (outer edge) if present.
 // If a bubble box exists, use it directly without guessing; if it is missing or unreasonable, fall back to the old method (expand by background color).
+// Colour of the letters: the median colour of the pixels inside the text box that differ from the background.
+// Correct whether the letters are lighter or darker than their background (e.g. white letters inside a black oval).
+function inkHex(data, W, H, raw, bg) {
+  const rs = [], gs = [], bs = [];
+  const x0 = Math.max(0, Math.floor(raw.x0)), x1 = Math.min(W, Math.ceil(raw.x1));
+  const y0 = Math.max(0, Math.floor(raw.y0)), y1 = Math.min(H, Math.ceil(raw.y1));
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const o = (y * W + x) * 4;
+      const dr = data[o] - bg.r, dg = data[o + 1] - bg.g, db = data[o + 2] - bg.b;
+      if (Math.sqrt(dr * dr + dg * dg + db * db) > 60) { rs.push(data[o]); gs.push(data[o + 1]); bs.push(data[o + 2]); }
+    }
+  }
+  if (rs.length < 20) return null; // too few letter pixels: let the caller fall back to the background rule
+  const med = (a) => a.slice().sort((p, q) => p - q)[a.length >> 1];
+  return '#' + [med(rs), med(gs), med(bs)].map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+
 function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   const y0lim = clipY ? clipY.y0 : 0;
   const y1lim = clipY ? clipY.y1 : H;
@@ -571,6 +589,13 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   // Background and text colours are sampled from the image (dominantColor)
   // Text area is almost empty (no text strokes): the block was wrongly assigned to this image -> discard
   let ink = inkBounds(data, W, raw, bg);
+  let textHex = inkHex(data, W, H, raw, bg);
+  // Safety: letters must contrast with the background. If the measured colour is too close, use black or white instead.
+  if (textHex && bg) {
+    const tn = parseInt(textHex.slice(1), 16);
+    const dr = ((tn >> 16) & 255) - bg.r, dg = ((tn >> 8) & 255) - bg.g, db = (tn & 255) - bg.b;
+    if (Math.sqrt(dr * dr + dg * dg + db * db) < 100) textHex = bg.dark ? '#ffffff' : '#000000';
+  }
   // Text box has no strokes but the bubble does: Gemini placed the text box off target, so use the whole bubble
   if (!ink && bubble) {
     const bb = { x0: Math.max(0, Math.floor(bubble.x0)), y0: Math.max(0, Math.floor(bubble.y0)), x1: Math.min(W, Math.ceil(bubble.x1)), y1: Math.min(H, Math.ceil(bubble.y1)) };
@@ -591,6 +616,7 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
     box, conf: 100, original: b.original || '', translated: b.translated, bg, raw,
     fromBubble, shape: ellipse ? 'ellipse' : 'rect',
     fillColor: /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : null,
+    textHex, // letter colour measured from the image (null if not found)
     // rotation: turn of the text block (degrees); angle: skew/tilt (degrees). Both default to 0.
     rotation: Number.isFinite(Number(b.rotation)) ? Number(b.rotation) : 0,
     angle: Number.isFinite(Number(b.angle)) ? Number(b.angle) : 0,
@@ -1842,3 +1868,30 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await clearTabState(tabId);
 });
+
+
+// ---------- Detector (comic-text-detector ONNX) chạy trong offscreen document ----------
+// Trả về { width, height, boxes: [{x0,y0,x1,y1,conf,cls}] } theo pixel của ảnh gốc.
+// Chỉ dùng khi đã đặt file model vào detector/model/comic-text-detector.onnx.
+const DETECTOR_PAGE = 'detector/offscreen.html';
+let offscreenCreating = null;
+
+async function ensureOffscreen() {
+  if (await chrome.offscreen.hasDocument()) return;
+  if (!offscreenCreating) {
+    offscreenCreating = chrome.offscreen.createDocument({
+      url: DETECTOR_PAGE,
+      reasons: ['BLOBS'],
+      justification: 'Chạy model phát hiện khung chữ (ONNX) trên ảnh truyện',
+    }).finally(() => { offscreenCreating = null; });
+  }
+  await offscreenCreating;
+}
+
+async function detectBoxes(blob) {
+  await ensureOffscreen();
+  const b64 = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+  const res = await chrome.runtime.sendMessage({ type: 'DETECT', b64, mime: blob.type || 'image/jpeg' });
+  if (!res || !res.ok) throw new Error((res && res.error) || 'detector không phản hồi');
+  return res;
+}
