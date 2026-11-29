@@ -305,8 +305,8 @@ For each block return:
   * speech bubble (round, oval, cloud, spiky): the outer edge of the bubble outline, touching its leftmost, rightmost, topmost and bottommost points.
   * rectangular dialogue or caption box (square or rounded rectangle, narration box): the ENTIRE box including its border.
   * text with NO bubble or box (lettering placed directly on the artwork): only a tight box around the text characters, including their outline/stroke/glow, and nothing else.
-  Never include the bubble tail/pointer, other bubbles, or surrounding artwork.
-- "text_box": the tight bounding box [ymin, xmin, ymax, xmax] of only the printed text lines inside, same 0-1000 normalization.
+  Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
+- "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
 - "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
@@ -565,12 +565,23 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   const area = (r) => Math.max(1, (r.x1 - r.x0) * (r.y1 - r.y0));
   let box, bg, fromBubble = false;
   if (bubble && area(bubble) <= area(raw) * 40) {
-    box = {
-      x0: Math.max(0, Math.min(bubble.x0, raw.x0)),
-      x1: Math.min(W, Math.max(bubble.x1, raw.x1)),
-      y0: Math.max(y0lim, Math.min(bubble.y0, raw.y0)),
-      y1: Math.min(y1lim, Math.max(bubble.y1, raw.y1)),
-    };
+    if (shapeOf(b) === 'ellipse') {
+      // round/oval bubble: the box is the bubble united with the text box
+      box = {
+        x0: Math.max(0, Math.min(bubble.x0, raw.x0)),
+        x1: Math.min(W, Math.max(bubble.x1, raw.x1)),
+        y0: Math.max(y0lim, Math.min(bubble.y0, raw.y0)),
+        y1: Math.min(y1lim, Math.max(bubble.y1, raw.y1)),
+      };
+    } else {
+      // rectangular box: the drawn box is Gemini's bubble_box; the text is fitted inside it
+      box = {
+        x0: Math.max(0, bubble.x0),
+        x1: Math.min(W, bubble.x1),
+        y0: Math.max(y0lim, bubble.y0),
+        y1: Math.min(y1lim, bubble.y1),
+      };
+    }
     bg = ringDominantColor(data, W, H, raw); // the bubble around the text, not the letters
     fromBubble = true;
   } else {
@@ -821,8 +832,8 @@ For each block return:
   * speech bubble (round, oval, cloud, spiky): the outer edge of the bubble outline, touching its leftmost, rightmost, topmost and bottommost points.
   * rectangular dialogue or caption box (square or rounded rectangle, narration box): the ENTIRE box including its border.
   * text with NO bubble or box (lettering placed directly on the artwork): only a tight box around the text characters, including their outline/stroke/glow, and nothing else.
-  Never include the bubble tail/pointer, other bubbles, or surrounding artwork.
-- "text_box": the tight bounding box [ymin, xmin, ymax, xmax] of only the printed text lines inside, same 0-1000 normalization.
+  Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
+- "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
 - "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
@@ -1410,8 +1421,8 @@ For each block return:
   * speech bubble (round, oval, cloud, spiky): the outer edge of the bubble outline, touching its leftmost, rightmost, topmost and bottommost points.
   * rectangular dialogue or caption box (square or rounded rectangle, narration box): the ENTIRE box including its border.
   * text with NO bubble or box (lettering placed directly on the artwork): only a tight box around the text characters, including their outline/stroke/glow, and nothing else.
-  Never include the bubble tail/pointer, other bubbles, or surrounding artwork.
-- "text_box": the tight bounding box [ymin, xmin, ymax, xmax] of only the printed text lines inside, same 0-1000 normalization.
+  Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
+- "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
 - "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
@@ -1446,7 +1457,7 @@ Many pieces may contain no text at all (just artwork or empty space): that is no
 // Process several tall images: cut each into pieces and queue them. When TALL_BATCH_PIECES pieces are ready, send one request,
 // keep the remainder to combine with the next image. When all pieces of an image are done, call onDone(that image's result)
 // right away, without waiting for other images. Return [{ img, items, width, height, error }] in imgs order.
-const TALL_BATCH_PIECES = 5; // each request groups at most 5 tall-image pieces
+const TALL_BATCH_PIECES = 2; // each request groups at most 2 tall-image pieces; an image with more pieces is sent in several requests
 async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
   // gi = the image's order in the whole run; piece labels are gi_i so the same piece always has the same label in every batch
   const recs = imgs.map((img, gi) => ({ img, gi, W: 0, H: 0, tiles: [], all: [], raw: [], error: null, pending: 0, result: null }));

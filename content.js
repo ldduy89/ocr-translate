@@ -1102,7 +1102,8 @@
       div.addEventListener('pointerdown', (e) => onBoxPointerDown(e, entry, idx));
       div.addEventListener('dblclick', (e) => startTextEdit(e, entry, idx));
       // Original font size from Gemini as a cap (never larger than the original text); if absent, use the measured line spacing
-      const cap = MAX_FONT_PX * sy; // on screen; the size is found by fitting the text into the bubble
+      // 40px cap only for round/oval bubbles (ellipse); rectangular boxes have no cap, the size is fitted to the box
+      const cap = it.shape === 'ellipse' ? MAX_FONT_PX * sy : 0;
       div.dataset.defColor = it.textHex || '#000000';
       div.dataset.defShape = it.shape === 'ellipse' ? 'ellipse' : 'rect';
       styleBox(div, entry.boxStyles && entry.boxStyles[idx]);
