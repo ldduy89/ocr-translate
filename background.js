@@ -824,6 +824,91 @@ async function translateAllGemini(tabId, urls, stats = { drawn: 0 }) {
     }
   }
 
+// ---------- Detector tìm khung trước, Gemini chỉ đọc và dịch theo số khung ----------
+// Trả về null nếu không dùng được (không có model, có ảnh cao...): khi đó dịch theo cách cũ.
+const DETECTOR_MIN_CONF = 0.4;
+
+async function readRegionsWithGemini(img, regions, apiKey, target) {
+  const b64 = bytesToBase64(new Uint8Array(await img.blob.arrayBuffer()));
+  const list = regions.map((r, i) => `[${i}] x0=${Math.round(r.x0)} y0=${Math.round(r.y0)} x1=${Math.round(r.x1)} y1=${Math.round(r.y1)}`).join('\n');
+  const prompt = `${contextBlock()}This image is a comic/manga page (${img.W} x ${img.H} px). A detector found these ${regions.length} numbered regions, as pixel boxes (x0, y0, x1, y1):
+${list}
+For each numbered region that holds readable dialogue, narration or caption text, return its index with the text. Do not merge or split regions and never change an index. Skip regions with no text, and skip sound effects and onomatopoeia.
+For each returned region:
+- "index": the number of the region.
+- "original": the exact text in that region, in its original language, line breaks replaced by spaces.
+- "translated": ${translationStyle(target)}
+- "shape": "ellipse" if the bubble is round, oval or cloud-like, otherwise "rect".
+- "font": estimated font size in px of the image, as "<size>px WildWords".
+Return ONLY JSON: {"regions":[{"index":0,"original":"...","translated":"...","shape":"rect","font":"30px WildWords"}]}`;
+  const body = JSON.stringify({
+    contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: img.mime, data: b64 } }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+  });
+  return geminiRotate(apiKey, body, parseJsonText);
+}
+
+async function translateWithDetector(tabId, loaded, apiKey, target, stats) {
+  if (!loaded.length || loaded.some((img) => img.tall)) return null; // ảnh rất cao: dùng đường cũ
+  try {
+    await detectBoxes(loaded[0].blob); // kiểm tra model có chạy được không
+  } catch (err) {
+    console.warn('[Detector] không dùng được, dịch theo cách cũ:', err.message);
+    return null;
+  }
+  let ok = 0;
+  const progress = () => {
+    stats.drawn = ok;
+    notify(tabId, { type: 'SHOW_INFO', text: `Đang dịch (detector): ${ok}/${loaded.length} ảnh...` });
+  };
+  progress();
+  for (const img of loaded) {
+    if (stopRequested()) break;
+    if (img.blank) continue;
+    try {
+      const det = await detectBoxes(img.blob);
+      const regions = det.boxes.filter((b) => b.conf >= DETECTOR_MIN_CONF);
+      if (!regions.length) { await markState(tabId, 'noText', img.srcUrl); continue; }
+      const W = det.width, H = det.height;
+      const result = await readRegionsWithGemini({ ...img, W, H }, regions, apiKey, target);
+      const blocks = [];
+      for (const r of (result && result.regions) || []) {
+        const reg = regions[Number(r.index)];
+        if (!reg || !r.translated) continue;
+        blocks.push({
+          original: String(r.original || ''),
+          translated: String(r.translated),
+          text_box: [(reg.y0 / H) * 1000, (reg.x0 / W) * 1000, (reg.y1 / H) * 1000, (reg.x1 / W) * 1000],
+          shape: r.shape === 'ellipse' ? 'ellipse' : 'rect',
+          font: r.font,
+        });
+      }
+      const bitmap = await createImageBitmap(img.blob);
+      try {
+        const items = itemsFromBlocks(blocks, bitmap, false);
+        if (items.length && !stopRequested()) {
+          notify(tabId, { type: 'OVERLAY_IMAGE', srcUrl: img.srcUrl, width: bitmap.width, height: bitmap.height, items });
+          ok++;
+          progress();
+          await markDone(tabId, img.srcUrl);
+        } else if (!items.length) {
+          await markState(tabId, 'noText', img.srcUrl);
+        }
+      } finally {
+        bitmap.close();
+      }
+    } catch (err) {
+      console.warn('[Detector] lỗi ảnh', img.srcUrl, err.message);
+    }
+  }
+  stats.drawn = ok;
+  notify(tabId, { type: 'SHOW_INFO', text: `Đã dịch ${ok}/${loaded.length} ảnh.` });
+  return true;
+}
+
+  // Detector mode first (when the model is available); otherwise the Gemini-only pipeline below
+  if ((await translateWithDetector(tabId, loaded, apiKey, target, stats)) !== null) return;
+
   const prompt = `${contextBlock()}You are given several images, each labeled "Image N". They are comic/manga pages or screenshots with speech bubbles or caption text.
 For each image, find every block of readable text. Merge lines that belong to the same sentence or bubble into one block.
 For each block return:
