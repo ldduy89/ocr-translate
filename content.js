@@ -1083,7 +1083,7 @@
         width: w + 'px',
         height: h + 'px',
         background: `rgb(${it.bg.r},${it.bg.g},${it.bg.b})`,
-        color: it.bg.dark ? '#fff' : '#000', // text colour follows the sampled background
+        color: it.textHex || '#000000', // letter colour from Gemini
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -1103,7 +1103,7 @@
       div.addEventListener('dblclick', (e) => startTextEdit(e, entry, idx));
       // Original font size from Gemini as a cap (never larger than the original text); if absent, use the measured line spacing
       const cap = MAX_FONT_PX * sy; // on screen; the size is found by fitting the text into the bubble
-      div.dataset.defColor = it.bg.dark ? '#ffffff' : '#000000';
+      div.dataset.defColor = it.textHex || '#000000';
       div.dataset.defShape = it.shape === 'ellipse' ? 'ellipse' : 'rect';
       styleBox(div, entry.boxStyles && entry.boxStyles[idx]);
       // Rotation and tilt from Gemini, turned around the centre of the box

@@ -34,7 +34,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 // ---------- Gemini: read and translate with a vision model ----------
 // ---------- Chapter context: a short description of the whole chapter, made once from its first pages ----------
 // Used only to understand the story (names, relationships, tone, forms of address); it is never translated.
-let activeChapterContext = ''; // used by the prompts while a translation runs
+let activeChapterContext = ''; // no chapter context is built any more (kept empty)
 const CONTEXT_SLICES = 30;     // the context uses the first pages until this many slices are counted
 const SLICE_H = 4000;          // a page taller than this is counted as more slices: floor(height / 4000) + 1
 const CONTEXT_VERSION = 7;     // stored contexts of another version are made again
@@ -299,6 +299,8 @@ Find every block of readable text. Merge lines that belong to the same sentence 
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
 - "translated": ${translationStyle(target)}
+- "addBackgroundColor": the exact hex colour of the background directly behind the text: the fill of the bubble or box, or the artwork colour under the text when there is no bubble (e.g. "#ffffff"). Read it from the background, not from the letters.
+- "fillColor": the exact hex colour of the letters themselves (e.g. "#000000").
 - "bubble_box": [ymin, xmin, ymax, xmax], integers normalized to 0-1000 relative to the image size. Its meaning depends on how the text is presented:
   * speech bubble (round, oval, cloud, spiky): the outer edge of the bubble outline, touching its leftmost, rightmost, topmost and bottommost points.
   * rectangular dialogue or caption box (square or rounded rectangle, narration box): the ENTIRE box including its border.
@@ -310,7 +312,7 @@ For each block return:
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
-Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}`;
+Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}`;
 
   const body = JSON.stringify({
     contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: base64 } }] }],
@@ -549,6 +551,14 @@ function nudgeOverlaps(items, W, H) {
 
 // Build one item from a Gemini block. raw = text box; bubble = bubble box (outer edge) if present.
 // If a bubble box exists, use it directly without guessing; if it is missing or unreasonable, fall back to the old method (expand by background color).
+// Hex colour from Gemini -> {r,g,b,dark}; null if it is not a valid #rrggbb
+function hexRgb(h) {
+  if (!/^#[0-9a-f]{6}$/i.test(h || '')) return null;
+  const n = parseInt(h.slice(1), 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return { r, g, b, dark: 0.299 * r + 0.587 * g + 0.114 * b < 128 };
+}
+
 function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   const y0lim = clipY ? clipY.y0 : 0;
   const y1lim = clipY ? clipY.y1 : H;
@@ -568,7 +578,9 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
     bg = r.bg;
     box = { x0: r.box.x0, x1: r.box.x1, y0: Math.max(y0lim, r.box.y0), y1: Math.min(y1lim, r.box.y1) };
   }
-  // Background and text colours are sampled from the image (dominantColor)
+  // Colours come from Gemini: addBackgroundColor = box background, fillColor = letters (white/black if missing)
+  const gemBg = hexRgb(b.addBackgroundColor);
+  if (gemBg) bg = gemBg;
   // Text area is almost empty (no text strokes): the block was wrongly assigned to this image -> discard
   let ink = inkBounds(data, W, raw, bg);
   // Text box has no strokes but the bubble does: Gemini placed the text box off target, so use the whole bubble
@@ -588,9 +600,10 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   // (Automatic discard of blocks without text strokes was removed: every block Gemini returns is kept.)
   const ellipse = fromBubble && shapeOf(b) === 'ellipse';
   return {
-    box, conf: 100, original: b.original || '', translated: b.translated, bg, raw,
+    box, conf: 100, original: b.original || '', translated: b.translated, raw,
     fromBubble, shape: ellipse ? 'ellipse' : 'rect',
-    fillColor: /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : null,
+    bg: gemBg || { r: 255, g: 255, b: 255, dark: false }, // Gemini's background colour
+    textHex: /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : '#000000', // Gemini's letter colour
     // rotation: turn of the text block (degrees); angle: skew/tilt (degrees). Both default to 0.
     rotation: Number.isFinite(Number(b.rotation)) ? Number(b.rotation) : 0,
     angle: Number.isFinite(Number(b.angle)) ? Number(b.angle) : 0,
@@ -747,7 +760,7 @@ function countReminder(n) {
   return `\n\nThis request contains exactly ${n} image${n === 1 ? '' : 's'}: labels "Image 0" to "Image ${n - 1}". The "images" array MUST have exactly ${n} entries, one for EVERY index from 0 to ${n - 1}. An image with no text at all (pure artwork, mostly black or empty, a cropped panel) STILL gets its own entry with an empty array, for example {"index":2,"summary":"pot on a table, no text","blocks":[]}. Never omit an entry because the image has nothing to translate.`;
 }
 
-const BATCH_MAX_IMAGES = 8; // small batch: lite models often return "no text" for the whole batch when the batch is large
+const BATCH_MAX_IMAGES = 2; // 2 images per request
 const PARALLEL_REQUESTS = 3; // number of requests running at the same time (Promise.all)
 const BATCH_PAUSE_MS = 3000; // pause after each group of requests before sending the next group
 const BATCH_MAX_BYTES = 10 * 1024 * 1024;
@@ -780,7 +793,6 @@ async function translateAllGemini(tabId, urls, stats = { drawn: 0 }) {
   const target = TARGET_NAMES[targetLang] || targetLang;
   const apiKey = await getGeminiKey();
   const list = [...new Set(urls)];
-  await prepareChapterContext(tabId, list, apiKey, target);
 
   const loaded = [];
   for (const srcUrl of list) {
@@ -803,6 +815,8 @@ For each image, find every block of readable text. Merge lines that belong to th
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
 - "translated": ${translationStyle(target)}
+- "addBackgroundColor": the exact hex colour of the background directly behind the text: the fill of the bubble or box, or the artwork colour under the text when there is no bubble (e.g. "#ffffff"). Read it from the background, not from the letters.
+- "fillColor": the exact hex colour of the letters themselves (e.g. "#000000").
 - "bubble_box": [ymin, xmin, ymax, xmax], integers normalized to 0-1000 relative to THAT image's size. Its meaning depends on how the text is presented:
   * speech bubble (round, oval, cloud, spiky): the outer edge of the bubble outline, touching its leftmost, rightmost, topmost and bottommost points.
   * rectangular dialogue or caption box (square or rounded rectangle, narration box): the ENTIRE box including its border.
@@ -814,7 +828,7 @@ For each block return:
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all. Never mix blocks between images.
-Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
+Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
 Use the same index number as the "Image N" label. Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific image shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks. This keeps every block attached to the right image.
 Many consecutive images may contain no text at all (just artwork or empty space): that is normal. Return an empty "blocks" array for them. NEVER move text from one image to another to fill a gap, and never shift blocks to the previous or next image. A block belongs only to the image where its text is actually printed, and its boxes are relative to that image.`;
@@ -1134,8 +1148,8 @@ function analyzeBox(data, W, H, box) {
 // ---------- Tall image: split into equal pieces, each piece no larger than the limit ----------
 // Enable/disable cutting tall images (images > TALL_LIMIT are cut into pieces)
 const SPLIT_TALL_IMAGES = true;
-const TALL_LIMIT = 4000; // only tall images taller than this are cut
-const TILE_MAX = 4000;   // each piece is at most TILE_MAX px; add one piece for every additional TILE_MAX px
+const TALL_LIMIT = 2000; // only images taller than this are cut
+const TILE_MAX = 2000;   // each piece is at most 2000 px tall
 const CUT_SEARCH = 600;  // search for the cut line within +-600px of the midpoint
 
 // Row ranges [y0, y1] covered by white speech bubbles: large bright blobs that do not touch the left or right edge
@@ -1257,8 +1271,8 @@ async function cutToTiles(blob, mime) {
   bitmap.close();
   const img = full.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
   const bubbles = bubbleRowRanges(img, W, H);
-  // Number of pieces: add one piece for every TILE_MAX px (each piece is always <= TILE_MAX)
-  const n = Math.floor(H / TILE_MAX) + 1;
+  // Number of pieces: enough pieces so that each one is <= TILE_MAX px
+  const n = Math.ceil(H / TILE_MAX);
   const cuts = [0];
   for (let i = 1; i < n; i++) {
     const prev = cuts[cuts.length - 1];
@@ -1390,6 +1404,8 @@ For each piece, find every block of readable text in THAT piece only. Merge line
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
 - "translated": ${translationStyle(target)}
+- "addBackgroundColor": the exact hex colour of the background directly behind the text: the fill of the bubble or box, or the artwork colour under the text when there is no bubble (e.g. "#ffffff"). Read it from the background, not from the letters.
+- "fillColor": the exact hex colour of the letters themselves (e.g. "#000000").
 - "bubble_box": [ymin, xmin, ymax, xmax], integers normalized to 0-1000 relative to THAT piece's size. Its meaning depends on how the text is presented:
   * speech bubble (round, oval, cloud, spiky): the outer edge of the bubble outline, touching its leftmost, rightmost, topmost and bottommost points.
   * rectangular dialogue or caption box (square or rounded rectangle, narration box): the ENTIRE box including its border.
@@ -1401,7 +1417,7 @@ For each block return:
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
-Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","blocks":[{"original":"...","translated":"...","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
+Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
 Use the same number as the "Image N" label, as a number (for example 7). Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific piece shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks.
 Many pieces may contain no text at all (just artwork or empty space): that is normal. Return an empty "blocks" array for them. NEVER move text from one piece to another to fill a gap. A block belongs only to the piece where its text is actually printed, and its boxes are relative to that piece.`;
@@ -1557,7 +1573,6 @@ async function geminiImageItems(blob, mime, apiKey, targetLang) {
 // Right-click image: Gemini returns boxes, convert them to pixel coordinates, then get the background color
 async function geminiImageBlocks(tabId, srcUrl, targetLang) {
   const key = await getGeminiKey();
-  activeChapterContext = await storedContextFor(srcUrl);
   const blob = await loadImageBlob(tabId, srcUrl);
   const mime = (blob.type || 'image/png').split(';')[0];
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
@@ -1593,7 +1608,6 @@ async function runImageViewer(tabId, srcUrl, quiet = false) {
   try {
     if (!srcUrl) throw new Error('Không lấy được đường dẫn ảnh.');
     const { targetLang } = await getSettings();
-    activeChapterContext = await storedContextFor(srcUrl);
     if (!quiet) notify(tabId, { type: 'SHOW_LOADING' });
     ref = await Account.charge(1); // must be logged in, have a key and have enough quota before translating
 
