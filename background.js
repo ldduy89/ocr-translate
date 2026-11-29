@@ -223,7 +223,7 @@ const GEMINI_MODELS = [
   'gemini-flash-lite-latest',
   'gemini-3.5-flash-lite',
 ];
-const CYCLE_WAIT_MS = 10000;
+const CYCLE_WAIT_MS = 5000; // after a full pass through all models, wait 5s then try again
 const MAX_CYCLES = 2;
 
 async function getSavedModelIndex() {
@@ -262,8 +262,12 @@ async function requestGemini(apiKey, model, body) {
 async function geminiRotate(apiKey, body, parse) {
   const start = await getSavedModelIndex();
   const errors = [];
-  for (let cycle = 0; cycle < MAX_CYCLES; cycle++) {
+  // Errors never end the loop: after a full pass through all models, wait CYCLE_WAIT_MS and start another pass,
+  // until a model succeeds. It only stops when the user cancels, or the API key itself is rejected (retrying cannot help).
+  const isKeyError = (m) => /HTTP (401|403)|API key not valid|API_KEY_INVALID/i.test(m);
+  for (let cycle = 1; ; cycle++) {
     for (let k = 0; k < GEMINI_MODELS.length; k++) {
+      if (cancelCheck()) throw new Error('Đã hủy');
       const idx = (start + k) % GEMINI_MODELS.length;
       const model = GEMINI_MODELS[idx];
       try {
@@ -273,14 +277,14 @@ async function geminiRotate(apiKey, body, parse) {
         return value;
       } catch (err) {
         errors.push(err.message);
+        if (errors.length > 20) errors.shift();
         console.warn('[Gemini]', err.message);
+        if (isKeyError(err.message)) throw new Error('API key bị từ chối: ' + err.message);
       }
     }
-    if (cycle < MAX_CYCLES - 1) {
-      await new Promise((r) => setTimeout(r, CYCLE_WAIT_MS));
-    }
+    console.warn(`[Gemini] hết vòng ${cycle}, nghỉ ${CYCLE_WAIT_MS / 1000}s rồi thử lại từ đầu`);
+    await new Promise((r) => setTimeout(r, CYCLE_WAIT_MS));
   }
-  throw new Error('Máy chủ đang lỗi, không xử lý được yêu cầu: ' + errors.slice(-3).join(' | '));
 }
 
 function parseJsonText(text, model) {
