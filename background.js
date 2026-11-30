@@ -32,12 +32,35 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 
 
 // ---------- Gemini: read and translate with a vision model ----------
-// ---------- Chapter context: a short description of the whole chapter, made once from its first pages ----------
+// ---------- Chapter context: the contexts (scenes) of the whole chapter and which images belong to each, made once per chapter ----------
 // Used only to understand the story (names, relationships, tone, forms of address); it is never translated.
-let activeChapterContext = ''; // no chapter context is built any more (kept empty)
-const CONTEXT_SLICES = 30;     // the context uses the first pages until this many slices are counted
-const SLICE_H = 4000;          // a page taller than this is counted as more slices: floor(height / 4000) + 1
-const CONTEXT_VERSION = 7;     // stored contexts of another version are made again
+// url -> context text of this run. The first request analyses ALL pages of the chapter, finds the contexts (scenes) in it
+// and says which images belong to which context; every translation request then gets the context of the images it contains.
+let pageContexts = new Map();
+const CONTEXT_SCALE = 0.4;                      // pages are shrunk to this fraction of their size for the context request
+const CONTEXT_MAX_BYTES = 14 * 1024 * 1024;     // total size of the context request; pages are shrunk further if above
+const CONTEXT_VERSION = 8;                      // stored contexts of another version are made again
+
+// Every image / piece sent for translation is first shrunk to SEND_SCALE of its width and height (JPEG, base64).
+// Boxes come back normalized 0-1000, so the full-resolution blob kept locally is still used for drawing.
+const SEND_SCALE = 0.7;
+async function scaledBlob(blob, scale, quality = 0.92) {
+  const bmp = await createImageBitmap(blob);
+  const w = Math.max(1, Math.round(bmp.width * scale));
+  const h = Math.max(1, Math.round(bmp.height * scale));
+  const c = new OffscreenCanvas(w, h);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; // JPEG has no transparency
+  ctx.fillRect(0, 0, w, h);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, 0, 0, w, h);
+  bmp.close();
+  return await c.convertToBlob({ type: 'image/jpeg', quality });
+}
+async function scaledForSend(blob) {
+  const out = await scaledBlob(blob, SEND_SCALE, 0.92);
+  return { mime: 'image/jpeg', data: bytesToBase64(new Uint8Array(await out.arrayBuffer())) };
+}
 
 // Pages of one chapter are in the same folder on the server; that folder is the key
 function chapterKey(srcUrl) {
@@ -49,67 +72,111 @@ function chapterKey(srcUrl) {
   }
 }
 
-// Prefix for the prompts: the chapter context, if there is one
-function contextBlock() {
-  if (!activeChapterContext) return '';
-  return `Context of this chapter, only to understand the characters, relationships, setting and tone. Do not translate it, and do not copy its wording:\n${activeChapterContext}\n\n`;
+// Prefix for a prompt: the context(s) of exactly the images in this request. entries = [{ label, srcUrl }]
+function contextBlockFor(entries) {
+  const groups = new Map(); // context text -> labels
+  for (const e of entries || []) {
+    const text = pageContexts.get(e.srcUrl);
+    if (!text) continue;
+    if (!groups.has(text)) groups.set(text, []);
+    groups.get(text).push(e.label);
+  }
+  if (!groups.size) return '';
+  const rule = 'only to understand the characters, relationships, setting and tone. Do not translate it, and do not copy its wording';
+  if (groups.size === 1 && [...groups.values()][0].length === entries.length) {
+    return `Context of ${entries.length > 1 ? 'these images' : 'this image'}, ${rule}:\n${[...groups.keys()][0]}\n\n`;
+  }
+  const lines = [...groups].map(([text, labels]) => `- Images ${labels.join(', ')}: ${text}`).join('\n');
+  return `Contexts (scenes) of the images in this request, ${rule}. Each context applies ONLY to the images named before it:\n${lines}\n\n`;
 }
 
-async function storedContextFor(srcUrl) {
+// Loads the stored contexts of this chapter into pageContexts when they cover every url of the list. Returns true if it did.
+async function loadStoredContexts(list) {
+  if (!list.length) return false;
   const { chapterCtx = {} } = await chrome.storage.local.get('chapterCtx');
-  const e = chapterCtx[chapterKey(srcUrl)];
-  return e && e.v === CONTEXT_VERSION ? e.text : ''; // a context of an older version is not used
+  const e = chapterCtx[chapterKey(list[0])];
+  if (!e || e.v !== CONTEXT_VERSION || !e.map || !Array.isArray(e.contexts)) return false;
+  if (!list.every((u) => e.contexts[e.map[u]])) return false;
+  for (const u of list) pageContexts.set(u, e.contexts[e.map[u]]);
+  return true;
 }
 
-// A page scaled down for the context request (JPEG, base64)
-async function smallJpegBase64(blob, maxW = 720, maxH = 1600, quality = 0.8) {
-  const bmp = await createImageBitmap(blob);
-  const h0 = bmp.height;
-  const k = Math.min(1, maxW / bmp.width, maxH / bmp.height);
-  const c = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * k)), Math.max(1, Math.round(bmp.height * k)));
-  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-  bmp.close();
-  const out = await c.convertToBlob({ type: 'image/jpeg', quality });
-  return { data: bytesToBase64(new Uint8Array(await out.arrayBuffer())), h: h0 };
-}
-
-// Makes the context from the first pages of the chapter (once per chapter, then stored). Failure: translate without it.
+// First request of a run: sends ALL pages of the chapter (shrunk to CONTEXT_SCALE), asks how many contexts there are and which
+// images belong to each. Made once per chapter, then stored. Failure: translate without context.
 async function prepareChapterContext(tabId, list, apiKey, target) {
-  activeChapterContext = '';
+  pageContexts = new Map();
   if (!list.length) return;
   try {
-    const cached = await storedContextFor(list[0]);
-    if (cached) {
-      activeChapterContext = cached;
+    if (await loadStoredContexts(list)) {
+      console.log('[Context] dùng bối cảnh đã lưu của chương');
       return;
     }
-    const images = [];
-    let slices = 0;
+    let pages = []; // { srcUrl, blob } with blob already shrunk
     for (const srcUrl of list) {
-      const blob = await loadImageBlob(tabId, srcUrl);
-      // Smaller pages for the context (it needs the story, not every letter): keeps the request size reasonable
-      const { data, h } = await smallJpegBase64(blob, 320, 640, 0.5);
-      const n = Math.floor(h / SLICE_H) + 1; // slices this page counts for
-      if (images.length && slices + n > CONTEXT_SLICES) break;
-      slices += n;
-      images.push({ inline_data: { mime_type: 'image/jpeg', data } });
-      if (slices >= CONTEXT_SLICES) break;
+      if (cancelCheck()) return;
+      try {
+        const blob = await loadImageBlob(tabId, srcUrl);
+        pages.push({ srcUrl, blob: await scaledBlob(blob, CONTEXT_SCALE, 0.7) });
+      } catch (err) {
+        console.warn('[Context] bỏ qua ảnh', srcUrl, err.message);
+      }
     }
-    const prompt = `These are the first pages of one comic/manga chapter, in reading order (top to bottom, page by page; a very tall page is one image). Write a short briefing for a translator into ${target}, plain text, at most 300 words, in this form:
-Characters: name and role of each character.
+    if (!pages.length) return;
+    // Keep the whole request under the size limit: shrink all pages again if needed
+    for (let tries = 0; tries < 3 && pages.reduce((n, p) => n + p.blob.size, 0) * 1.37 > CONTEXT_MAX_BYTES; tries++) {
+      pages = await Promise.all(pages.map(async (p) => ({ srcUrl: p.srcUrl, blob: await scaledBlob(p.blob, 0.7, 0.6) })));
+    }
+    const n = pages.length;
+    const parts = [{ text: `These are ALL ${n} pages of one comic/manga chapter, in reading order. Each page is labeled "Image N", N from 0 to ${n - 1}. A very tall page is one image.
+Find the distinct CONTEXTS in the chapter. A context is one continuous scene or situation: the same place and time with the same group of characters. Start a new context only when the scene, place, time or the group of characters really changes; do not make one context per page. Contexts follow the reading order.
+Every image belongs to exactly one context, and every context lists the images that belong to it.
+For each context write a short briefing for a translator into ${target}, plain text, at most 120 words, no markdown, in this form:
+Characters: name and role of each character in this context.
 Setting: where and when.
 Tone: the mood and the way people speak.
 Relationships: how the characters are related or close (family, colleagues, lovers, teacher and student, and so on). Do not give pronouns or forms of address.
-No markdown.`;
+Return ONLY JSON in this form: {"contexts":[{"images":[0,1,2],"text":"Characters: ... Setting: ... Tone: ... Relationships: ..."}]}` }];
+    for (let i = 0; i < n; i++) {
+      parts.push({ text: `Image ${i}:` });
+      parts.push({ inline_data: { mime_type: 'image/jpeg', data: bytesToBase64(new Uint8Array(await pages[i].blob.arrayBuffer())) } });
+    }
     const body = JSON.stringify({
-      contents: [{ parts: [{ text: prompt }, ...images] }],
-      generationConfig: { temperature: 0 },
+      contents: [{ parts }],
+      generationConfig: { responseMimeType: 'application/json', temperature: 0 },
     });
-    const text = await geminiRotate(apiKey, body, (t) => String(t || '').trim());
+    const result = await geminiRotate(apiKey, body, (t, model) => {
+      const o = parseJsonText(t, model);
+      if (!o || !Array.isArray(o.contexts) || !o.contexts.length) throw new Error(`${model}: không có bối cảnh trong kết quả`);
+      return o;
+    });
+    // image index -> context index (first claim wins); images nobody claimed join the context of the image before them
+    const contexts = result.contexts.map((c) => String(c && c.text || '').trim());
+    const owner = new Array(n).fill(-1);
+    result.contexts.forEach((c, ci) => {
+      for (const v of (c && Array.isArray(c.images) ? c.images : [])) {
+        const i = Number(v);
+        if (Number.isInteger(i) && i >= 0 && i < n && owner[i] === -1) owner[i] = ci;
+      }
+    });
+    let last = owner.find((o) => o !== -1);
+    if (last === undefined) last = 0;
+    for (let i = 0; i < n; i++) {
+      if (owner[i] === -1) owner[i] = last;
+      else last = owner[i];
+    }
+    const map = {};
+    pages.forEach((pg, i) => {
+      map[pg.srcUrl] = owner[i];
+      if (contexts[owner[i]]) pageContexts.set(pg.srcUrl, contexts[owner[i]]);
+    });
+    console.log(`[Context] ${contexts.length} bối cảnh cho ${n} ảnh`, result.contexts.map((c, ci) => ({
+      context: ci + 1,
+      images: owner.map((o, i) => (o === ci ? i : -1)).filter((i) => i >= 0),
+      text: contexts[ci],
+    })));
     const { chapterCtx = {} } = await chrome.storage.local.get('chapterCtx');
-    chapterCtx[chapterKey(list[0])] = { text, v: CONTEXT_VERSION, at: Date.now() };
+    chapterCtx[chapterKey(list[0])] = { v: CONTEXT_VERSION, at: Date.now(), contexts, map };
     await chrome.storage.local.set({ chapterCtx });
-    activeChapterContext = text;
   } catch (err) {
     console.warn('[Context] không tạo được bối cảnh chương, dịch không có bối cảnh', err);
   }
@@ -255,7 +322,28 @@ async function requestGemini(apiKey, model, body) {
     throw new Error(`${model}: HTTP ${res.status} ${detail}`);
   }
   const data = await res.json();
+  logGeminiUsage(model, data);
   return (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+}
+
+// Token usage of the whole run: Gemini returns it in usageMetadata of every response
+let geminiTokens = { requests: 0, prompt: 0, output: 0, thoughts: 0, total: 0 };
+function logGeminiUsage(model, data) {
+  const u = data && data.usageMetadata;
+  if (!u) return;
+  const prompt = u.promptTokenCount || 0;
+  const output = u.candidatesTokenCount || 0;
+  const thoughts = u.thoughtsTokenCount || 0;
+  const total = u.totalTokenCount || prompt + output + thoughts;
+  geminiTokens.requests++;
+  geminiTokens.prompt += prompt;
+  geminiTokens.output += output;
+  geminiTokens.thoughts += thoughts;
+  geminiTokens.total += total;
+  const finish = data?.candidates?.[0]?.finishReason;
+  console.log(`[Token] ${model}: gửi ${prompt} | trả về ${output}${thoughts ? ' | suy nghĩ ' + thoughts : ''} | tổng ${total}`
+    + (finish && finish !== 'STOP' ? ` | finishReason ${finish}` : '')
+    + ` || cả lượt: ${geminiTokens.requests} request, tổng ${geminiTokens.total} token (gửi ${geminiTokens.prompt}, trả về ${geminiTokens.output}${geminiTokens.thoughts ? ', suy nghĩ ' + geminiTokens.thoughts : ''})`);
 }
 
 // Try the models in order; parse(text) reads the result, and errors here also switch to the next model
@@ -296,9 +384,9 @@ function parseJsonText(text, model) {
 }
 
 // Call for one image
-async function callGemini(apiKey, base64, mime, targetLang) {
+async function callGemini(apiKey, base64, mime, targetLang, srcUrl = null) {
   const target = TARGET_NAMES[targetLang] || targetLang;
-  const prompt = `${contextBlock()}This image is a comic/manga page or a screenshot containing speech bubbles or caption text.
+  const prompt = `${contextBlockFor(srcUrl ? [{ label: '0', srcUrl }] : [])}This image is a comic/manga page or a screenshot containing speech bubbles or caption text.
 Find every block of readable text. Merge lines that belong to the same sentence or bubble into one block.
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
@@ -556,6 +644,26 @@ function nudgeOverlaps(items, W, H) {
 // Build one item from a Gemini block. raw = text box; bubble = bubble box (outer edge) if present.
 // If a bubble box exists, use it directly without guessing; if it is missing or unreasonable, fall back to the old method (expand by background color).
 // Hex colour from Gemini -> {r,g,b,dark}; null if it is not a valid #rrggbb
+// Text colour check: if the letters are too close to the background colour (low contrast), use black or white instead
+const MIN_TEXT_CONTRAST = 3; // WCAG contrast ratio; below this the colours are treated as "the same"
+function relLuminance(r, g, b) {
+  const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+function contrastRatio(a, b) {
+  const l1 = relLuminance(a.r, a.g, a.b), l2 = relLuminance(b.r, b.g, b.b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+function readableTextHex(textHex, bg, original) {
+  const t = hexRgb(textHex);
+  if (!t || !bg) return textHex;
+  if (contrastRatio(t, bg) >= MIN_TEXT_CONTRAST) return textHex;
+  const black = { r: 0, g: 0, b: 0 }, white = { r: 255, g: 255, b: 255 };
+  const fixed = contrastRatio(black, bg) >= contrastRatio(white, bg) ? '#000000' : '#ffffff';
+  console.warn(`[OCR] màu chữ ${textHex} gần giống màu nền rgb(${bg.r},${bg.g},${bg.b}), đổi thành ${fixed}`, original || '');
+  return fixed;
+}
+
 function hexRgb(h) {
   if (!/^#[0-9a-f]{6}$/i.test(h || '')) return null;
   const n = parseInt(h.slice(1), 16);
@@ -614,11 +722,13 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   // and a reasonable amount of text strokes; drawing/noise areas are dropped instead of drawing a sub over the artwork.
   // (Automatic discard of blocks without text strokes was removed: every block Gemini returns is kept.)
   const ellipse = fromBubble && shapeOf(b) === 'ellipse';
+  const finalBg = gemBg || { r: 255, g: 255, b: 255, dark: false };
+  const geminiText = /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : '#000000';
   return {
     box, conf: 100, original: b.original || '', translated: b.translated, raw,
     fromBubble, shape: ellipse ? 'ellipse' : 'rect',
-    bg: gemBg || { r: 255, g: 255, b: 255, dark: false }, // Gemini's background colour
-    textHex: /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : '#000000', // Gemini's letter colour
+    bg: finalBg, // Gemini's background colour
+    textHex: readableTextHex(geminiText, finalBg, b.original), // Gemini's letter colour, switched to black/white if it blends into the background
     // rotation: turn of the text block (degrees); angle: skew/tilt (degrees). Both default to 0.
     rotation: Number.isFinite(Number(b.rotation)) ? Number(b.rotation) : 0,
     angle: Number.isFinite(Number(b.angle)) ? Number(b.angle) : 0,
@@ -775,7 +885,7 @@ function countReminder(n) {
   return `\n\nThis request contains exactly ${n} image${n === 1 ? '' : 's'}: labels "Image 0" to "Image ${n - 1}". The "images" array MUST have exactly ${n} entries, one for EVERY index from 0 to ${n - 1}. An image with no text at all (pure artwork, mostly black or empty, a cropped panel) STILL gets its own entry with an empty array, for example {"index":2,"summary":"pot on a table, no text","blocks":[]}. Never omit an entry because the image has nothing to translate.`;
 }
 
-const BATCH_MAX_IMAGES = 2; // 2 images per request
+const BATCH_MAX_IMAGES = 15; // 15 images per request
 const PARALLEL_REQUESTS = 3; // number of requests running at the same time (Promise.all)
 const BATCH_PAUSE_MS = 3000; // pause after each group of requests before sending the next group
 const BATCH_MAX_BYTES = 10 * 1024 * 1024;
@@ -803,11 +913,15 @@ let geminiReport = new Map();
 
 async function translateAllGemini(tabId, urls, stats = { drawn: 0 }) {
   geminiReport = new Map();
+  geminiTokens = { requests: 0, prompt: 0, output: 0, thoughts: 0, total: 0 };
   busyStopped = false;
   const { targetLang } = await getSettings();
   const target = TARGET_NAMES[targetLang] || targetLang;
   const apiKey = await getGeminiKey();
   const list = [...new Set(urls)];
+
+  // First request: analyse all pages of the chapter into contexts (scenes) and which images belong to each
+  await prepareChapterContext(tabId, list, apiKey, target);
 
   const loaded = [];
   for (const srcUrl of list) {
@@ -825,7 +939,7 @@ async function translateAllGemini(tabId, urls, stats = { drawn: 0 }) {
     }
   }
 
-  const prompt = `${contextBlock()}You are given several images, each labeled "Image N". They are comic/manga pages or screenshots with speech bubbles or caption text.
+  const prompt = `You are given several images, each labeled "Image N". They are comic/manga pages or screenshots with speech bubbles or caption text.
 For each image, find every block of readable text. Merge lines that belong to the same sentence or bubble into one block.
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
@@ -864,11 +978,13 @@ Many consecutive images may contain no text at all (just artwork or empty space)
 
   // Send one group of images in one request; return a blocks array per image (null = missing)
   const askBatch = async (imgs, hint) => {
-    const parts = [{ text: prompt + countReminder(imgs.length) + (hint ? '\n' + hint : '') }];
+    const ctx = contextBlockFor(imgs.map((img, i) => ({ label: String(i), srcUrl: img.srcUrl })));
+    const parts = [{ text: ctx + prompt + countReminder(imgs.length) + (hint ? '\n' + hint : '') }];
     for (let i = 0; i < imgs.length; i++) {
       const img = imgs[i];
       parts.push({ text: `Image ${i}:` });
-      parts.push({ inline_data: { mime_type: img.mime, data: bytesToBase64(new Uint8Array(await img.blob.arrayBuffer())) } });
+      const sent = await scaledForSend(img.blob);
+      parts.push({ inline_data: { mime_type: sent.mime, data: sent.data } });
     }
     const body = JSON.stringify({
       contents: [{ parts }],
@@ -1412,7 +1528,7 @@ async function callGeminiPieces(apiKey, pieces, targetLang) {
     const part = p.rec.tiles.indexOf(p.tile) + 1;
     return `- Image ${p.label}: part ${part} of ${total} of page ${pageNo.get(p.rec)}`;
   }).join('\n');
-  const prompt = `${contextBlock()}You are given several vertical pieces of one or more comic/manga pages or screenshots. Each piece is labeled "Image N", where N is its number. Each piece is either a whole page or one part of a page that was cut into several vertical parts, from top to bottom. Pieces with the same page number belong to the same page. Cut parts are split at blank gutters between panels, so no text block is split across two parts. Pieces of different pages are unrelated: NEVER move a block from one page to another.
+  const prompt = `${contextBlockFor(pieces.map((p) => ({ label: p.label, srcUrl: p.rec.img.srcUrl })))}You are given several vertical pieces of one or more comic/manga pages or screenshots. Each piece is labeled "Image N", where N is its number. Each piece is either a whole page or one part of a page that was cut into several vertical parts, from top to bottom. Pieces with the same page number belong to the same page. Cut parts are split at blank gutters between panels, so no text block is split across two parts. Pieces of different pages are unrelated: NEVER move a block from one page to another.
 Layout of this request:
 ${layout}
 For each piece, find every block of readable text in THAT piece only. Merge lines that belong to the same sentence or bubble into one block.
@@ -1461,7 +1577,7 @@ Many pieces may contain no text at all (just artwork or empty space): that is no
 // Process several tall images: cut each into pieces and queue them. When TALL_BATCH_PIECES pieces are ready, send one request,
 // keep the remainder to combine with the next image. When all pieces of an image are done, call onDone(that image's result)
 // right away, without waiting for other images. Return [{ img, items, width, height, error }] in imgs order.
-const TALL_BATCH_PIECES = 2; // each request groups at most 2 tall-image pieces; an image with more pieces is sent in several requests
+const TALL_BATCH_PIECES = 15; // each request groups at most 15 tall-image pieces; an image with more pieces is sent in several requests
 async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
   // gi = the image's order in the whole run; piece labels are gi_i so the same piece always has the same label in every batch
   const recs = imgs.map((img, gi) => ({ img, gi, W: 0, H: 0, tiles: [], all: [], raw: [], error: null, pending: 0, result: null }));
@@ -1490,12 +1606,13 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
         const pieces = [];
         for (const p of live) {
           const tile = p.rec.tiles[p.i];
+          const sent = await scaledForSend(tile.blob);
           pieces.push({
             label: String(tile.seq),
             rec: p.rec,
             tile,
-            mime: tile.mime,
-            base64: bytesToBase64(new Uint8Array(await tile.blob.arrayBuffer())),
+            mime: sent.mime,
+            base64: sent.data,
           });
         }
         const byLabel = await callGeminiPieces(apiKey, pieces, targetLang);
@@ -1507,7 +1624,7 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
           let blocks = byLabel.get(pc.label);
           if (!blocks) {
             console.warn(`[TILE] đoạn ${pc.label} thiếu trong kết quả gộp, gửi riêng`);
-            blocks = await callGemini(apiKey, pc.base64, pc.mime, targetLang);
+            blocks = await callGemini(apiKey, pc.base64, pc.mime, targetLang, pc.rec.img.srcUrl);
           }
           pc.rec.raw.push(...blocks.map((b) => ({ ...b, _piece: pc.label })));
           const its = await itemsFromTileLocal(blocks, pc.tile, pc.rec.W);
@@ -1579,8 +1696,8 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
 }
 
 // One image (for right-click) -> items to overlay on the page
-async function geminiImageItems(blob, mime, apiKey, targetLang) {
-  const [r] = await geminiTallBatch([{ blob, mime }], apiKey, targetLang);
+async function geminiImageItems(blob, mime, apiKey, targetLang, srcUrl = null) {
+  const [r] = await geminiTallBatch([{ blob, mime, srcUrl }], apiKey, targetLang);
   if (r.error) throw r.error;
   return { items: r.items, width: r.width, height: r.height, blocks: r.blocks || [] };
 }
@@ -1593,7 +1710,9 @@ async function geminiImageBlocks(tabId, srcUrl, targetLang) {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
     throw new Error(`Máy chủ không hỗ trợ định dạng ${mime}`);
   }
-  return geminiImageItems(blob, mime, key, targetLang);
+  pageContexts = new Map();
+  await loadStoredContexts([srcUrl]).catch(() => false);
+  return geminiImageItems(blob, mime, key, targetLang, srcUrl);
 }
 
 // ---------- Translate one image (right-click) ----------
