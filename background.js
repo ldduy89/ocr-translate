@@ -387,7 +387,9 @@ function parseJsonText(text, model) {
 async function callGemini(apiKey, base64, mime, targetLang, srcUrl = null) {
   const target = TARGET_NAMES[targetLang] || targetLang;
   const prompt = `${contextBlockFor(srcUrl ? [{ label: '0', srcUrl }] : [])}This image is a comic/manga page or a screenshot containing speech bubbles or caption text.
-Find every block of readable text. Merge lines that belong to the same sentence or bubble into one block.
+Find every block of readable text.
+1. MERGE: Adjacent or closely positioned dialogue lines/segments that share the SAME font size MUST be merged into ONE single object with a combined bounding box (never split consecutive lines of the same font size that sit close together).
+2. SPLIT: Adjacent lines or segments that have DIFFERENT font sizes MUST be split into separate independent objects - never merge different font sizes even if they are right next to each other.
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
 - "translated": ${translationStyle(target)}
@@ -404,6 +406,7 @@ For each block return:
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
+You MUST ALWAYS return the JSON, even when the image is blank or has no text at all: in that case return {"blocks":[]}. Never answer with an empty reply or plain text.
 Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}`;
 
   const body = JSON.stringify({
@@ -447,7 +450,15 @@ function mapImageResults(result, count) {
   const byIndex = new Map();
   for (const e of list) {
     const idx = Number(e && e.index);
-    if (Number.isInteger(idx) && idx >= 0 && idx < count) byIndex.set(idx, e.blocks || []);
+    if (Number.isInteger(idx) && idx >= 0 && idx < count) {
+      let blocks = e.blocks || [];
+      console.log(`[BLANK] ảnh ${idx}: blank=${e.blank} | màu "${e.color}" | ${e.summary || ''}`);
+      if (e.blank === true && blocks.length) {
+        console.warn(`[BLANK] ảnh ${idx} được báo là ảnh trống nhưng có ${blocks.length} khối, bỏ các khối này (vòng kiểm tra lại sẽ hỏi lại)`);
+        blocks = [];
+      }
+      byIndex.set(idx, blocks);
+    }
   }
   // Don't guess by position: an image whose index Gemini did not return correctly gets null so it is re-sent alone
   const noIndexes = list.length === count && list.every((e) => e && e.index === undefined);
@@ -503,6 +514,57 @@ function inkBounds(data, W, raw, bg) {
   let count = 0;
   for (let i = 0; i < h; i++) count += rows[i];
   return { x0: x0 + tx0, x1: x0 + tx1 + 1, y0: y0 + ty0, y1: y0 + ty1 + 1, count, area: w * h };
+}
+
+// Two blocks stacked right against each other (the same bubble cut in two by the piece boundary, or a bubble the model split in
+// two): their left and right edges are about the same, and the top of the lower one is at most MERGE_Y_GAP px below the bottom
+// of the upper one. They are merged into ONE block: boxes joined, texts joined top to bottom.
+const MERGE_Y_GAP = 5;     // largest vertical gap (px) between the two boxes to merge them
+const MERGE_X_TOL = 0.1;   // left and right edges may differ by up to 10% of the wider box (at least 8px)
+function mergeTwoItems(top, bot) {
+  const area = (b) => (b.x1 - b.x0) * (b.y1 - b.y0);
+  const main = area(top.box) >= area(bot.box) ? top : bot; // colours, shape, rotation come from the larger block
+  const union = (p, q) => (p && q ? { x0: Math.min(p.x0, q.x0), y0: Math.min(p.y0, q.y0), x1: Math.max(p.x1, q.x1), y1: Math.max(p.y1, q.y1) } : (p || q || null));
+  const avg = (p, q) => (Number.isFinite(p) && Number.isFinite(q) ? (p + q) / 2 : (Number.isFinite(p) ? p : q));
+  return {
+    ...main,
+    box: union(top.box, bot.box),
+    original: [top.original, bot.original].filter(Boolean).join(' '),
+    translated: [top.translated, bot.translated].filter(Boolean).join(' '),
+    raw: union(top.raw, bot.raw),
+    fromBubble: !!(top.fromBubble || bot.fromBubble),
+    shape: top.shape === 'ellipse' || bot.shape === 'ellipse' ? 'ellipse' : 'rect',
+    linePx: avg(top.linePx, bot.linePx),
+    fontPx: avg(top.fontPx, bot.fontPx),
+    inkBox: union(top.inkBox, bot.inkBox),
+    bubbleRect: union(top.bubbleRect, bot.bubbleRect),
+  };
+}
+function canMergeItems(a, b) {
+  const [top, bot] = a.box.y0 <= b.box.y0 ? [a, b] : [b, a];
+  const wide = Math.max(top.box.x1 - top.box.x0, bot.box.x1 - bot.box.x0);
+  const tol = Math.max(8, MERGE_X_TOL * wide);
+  if (Math.abs(top.box.x0 - bot.box.x0) > tol || Math.abs(top.box.x1 - bot.box.x1) > tol) return false;
+  return Math.abs(bot.box.y0 - top.box.y1) <= MERGE_Y_GAP;
+}
+function mergeAdjacentItems(items) {
+  const out = items.slice();
+  let again = true;
+  while (again) {
+    again = false;
+    for (let i = 0; i < out.length && !again; i++) {
+      for (let j = i + 1; j < out.length; j++) {
+        if (!canMergeItems(out[i], out[j])) continue;
+        const [top, bot] = out[i].box.y0 <= out[j].box.y0 ? [out[i], out[j]] : [out[j], out[i]];
+        console.log('[MERGE] gộp 2 khối liền kề', { trên: top.translated, dưới: bot.translated });
+        out[i] = mergeTwoItems(top, bot);
+        out.splice(j, 1);
+        again = true;
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 // Two expanded boxes may overlap (two speech bubbles touching): cut at the midpoint
@@ -856,9 +918,10 @@ function itemsFromBlocks(blocks, bitmap, strict) {
     const it = buildItem(b, raw, bubbleR, data, W, H, null, strict);
     if (it) items.push(it);
   }
-  avoidOverlap(items);
-  nudgeOverlaps(items, W, H);
-  return items;
+  const merged = mergeAdjacentItems(items);
+  avoidOverlap(merged);
+  nudgeOverlaps(merged, W, H);
+  return merged;
 }
 
 // Image that is almost one color (black/white separator): no need to send to Gemini
@@ -940,7 +1003,9 @@ async function translateAllGemini(tabId, urls, stats = { drawn: 0 }) {
   }
 
   const prompt = `You are given several images, each labeled "Image N". They are comic/manga pages or screenshots with speech bubbles or caption text.
-For each image, find every block of readable text. Merge lines that belong to the same sentence or bubble into one block.
+For each image, find every block of readable text.
+1. MERGE: Adjacent or closely positioned dialogue lines/segments that share the SAME font size MUST be merged into ONE single object with a combined bounding box (never split consecutive lines of the same font size that sit close together).
+2. SPLIT: Adjacent lines or segments that have DIFFERENT font sizes MUST be split into separate independent objects - never merge different font sizes even if they are right next to each other.
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
 - "translated": ${translationStyle(target)}
@@ -957,9 +1022,11 @@ For each block return:
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all. Never mix blocks between images.
-Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
+Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
 Use the same index number as the "Image N" label. Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific image shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks. This keeps every block attached to the right image.
+For EVERY image you MUST also return these two fields before its blocks, never leave them out: "color": the dominant colour of that image in 1-3 words (e.g. "plain white", "black", "pink room artwork", "mixed colour artwork"); "blank": true ONLY if the image has no readable text and no artwork at all (a plain white, black or single-colour gutter or empty space), otherwise false. An image with "blank": true MUST have an empty "blocks" array.
+You MUST ALWAYS return the full JSON with one complete entry for every image, even when an image is blank or has no text at all: never answer with an empty reply, plain text or an empty "images" array. A blank image still gets its entry with "index", "summary", "color", "blank": true and "blocks": [].
 Many consecutive images may contain no text at all (just artwork or empty space): that is normal. Return an empty "blocks" array for them. NEVER move text from one image to another to fill a gap, and never shift blocks to the previous or next image. A block belongs only to the image where its text is actually printed, and its boxes are relative to that image.`;
 
   let ok = 0;
@@ -1531,7 +1598,9 @@ async function callGeminiPieces(apiKey, pieces, targetLang) {
   const prompt = `${contextBlockFor(pieces.map((p) => ({ label: p.label, srcUrl: p.rec.img.srcUrl })))}You are given several vertical pieces of one or more comic/manga pages or screenshots. Each piece is labeled "Image N", where N is its number. Each piece is either a whole page or one part of a page that was cut into several vertical parts, from top to bottom. Pieces with the same page number belong to the same page. Cut parts are split at blank gutters between panels, so no text block is split across two parts. Pieces of different pages are unrelated: NEVER move a block from one page to another.
 Layout of this request:
 ${layout}
-For each piece, find every block of readable text in THAT piece only. Merge lines that belong to the same sentence or bubble into one block.
+For each piece, find every block of readable text in THAT piece only.
+1. MERGE: Adjacent or closely positioned dialogue lines/segments that share the SAME font size MUST be merged into ONE single object with a combined bounding box (never split consecutive lines of the same font size that sit close together).
+2. SPLIT: Adjacent lines or segments that have DIFFERENT font sizes MUST be split into separate independent objects - never merge different font sizes even if they are right next to each other.
 For each block return:
 - "original": the exact text as written, in its original language, with line breaks replaced by spaces.
 - "translated": ${translationStyle(target)}
@@ -1548,9 +1617,11 @@ For each block return:
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
-Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
+Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
 Use the same number as the "Image N" label, as a number (for example 7). Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific piece shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks.
+For EVERY piece you MUST also return these two fields before its blocks, never leave them out: "color": the dominant colour of that piece in 1-3 words (e.g. "plain white", "black", "pink room artwork", "mixed colour artwork"); "blank": true ONLY if the piece has no readable text and no artwork at all (a plain white, black or single-colour gutter or empty space), otherwise false. A piece with "blank": true MUST have an empty "blocks" array.
+You MUST ALWAYS return the full JSON with one complete entry for every piece, even when a piece is blank or has no text at all: never answer with an empty reply, plain text or an empty "images" array. A blank piece still gets its entry with "index", "summary", "color", "blank": true and "blocks": [].
 Many pieces may contain no text at all (just artwork or empty space): that is normal. Return an empty "blocks" array for them. NEVER move text from one piece to another to fill a gap. A block belongs only to the piece where its text is actually printed, and its boxes are relative to that piece.`;
 
   const reminder = `\n\nThis request contains exactly ${pieces.length} pieces, with these labels: ${labels.map((l) => '"' + l + '"').join(', ')}. The "images" array MUST have exactly ${pieces.length} entries, one for EVERY label listed. A piece with no text STILL gets its own entry with an empty array. Never omit an entry.`;
@@ -1566,11 +1637,16 @@ Many pieces may contain no text at all (just artwork or empty space): that is no
   const result = await geminiRotate(apiKey, body, parseJsonText);
   const list = Array.isArray(result.images) ? result.images : [];
   const byLabel = new Map();
+  const meta = new Map(); // blank / colour / summary the model reported for each piece
   for (const e of list) {
-    if (e && e.index !== undefined) byLabel.set(String(e.index).trim(), e.blocks || []);
+    if (e && e.index !== undefined) {
+      byLabel.set(String(e.index).trim(), e.blocks || []);
+      meta.set(String(e.index).trim(), { blank: e.blank, color: e.color, summary: e.summary });
+    }
   }
   const out = new Map();
   for (const l of labels) if (byLabel.has(l)) out.set(l, byLabel.get(l));
+  out.meta = meta;
   return out;
 }
 
@@ -1588,7 +1664,7 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
     if (rec.error) {
       rec.result = { img: rec.img, whole: rec.whole, blocks: [], items: [], width: rec.W, height: rec.H, error: rec.error };
     } else {
-      const items = dedupeItems(rec.all);
+      const items = mergeAdjacentItems(dedupeItems(rec.all));
       avoidOverlap(items);
       nudgeOverlaps(items, rec.W, rec.H);
       rec.result = { img: rec.img, whole: rec.whole, blocks: rec.raw, items, width: rec.W, height: rec.H, error: null };
@@ -1622,8 +1698,15 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
         for (const pc of pieces) await logPieceThumb(pc.label, pc.tile.blob);
         for (const pc of pieces) {
           let blocks = byLabel.get(pc.label);
+          const meta = (byLabel.meta && byLabel.meta.get(pc.label)) || {};
+          console.log(`[BLANK] đoạn ${pc.label}: blank=${meta.blank} | màu "${meta.color}" | ${meta.summary || ''} | ${blocks ? blocks.length : 'thiếu'} khối`);
+          if (meta.blank === undefined || !meta.color) console.warn(`[BLANK] đoạn ${pc.label}: model không trả đủ blank/color`);
           if (!blocks) {
             console.warn(`[TILE] đoạn ${pc.label} thiếu trong kết quả gộp, gửi riêng`);
+            blocks = await callGemini(apiKey, pc.base64, pc.mime, targetLang, pc.rec.img.srcUrl);
+          } else if (meta.blank === true && blocks.length) {
+            // The model says this piece is empty yet gave it blocks: the text probably belongs to another piece, so ask for this piece alone
+            console.warn(`[BLANK] đoạn ${pc.label} được báo là trống nhưng có ${blocks.length} khối, gửi riêng`);
             blocks = await callGemini(apiKey, pc.base64, pc.mime, targetLang, pc.rec.img.srcUrl);
           }
           pc.rec.raw.push(...blocks.map((b) => ({ ...b, _piece: pc.label })));
