@@ -270,7 +270,32 @@ chrome.storage.sync.get({ subFont: DEFAULTS.subFont }).then((s) => {
   fontInput.value = fontLabel(fontValue);
 });
 
-$('settings').onclick = () => openModal(modal, $('settings'));
+// ---------- Per-page switch (saved as the list of disabled origins) ----------
+const pageEnabledCb = $('pageEnabled');
+
+async function currentOrigin() {
+  const tab = await activeTab();
+  try { return new URL(tab.url).origin; } catch { return null; } // chrome:// and other internal pages have no usable origin
+}
+
+async function refreshPageToggle() {
+  const origin = await currentOrigin();
+  const { disabledOrigins = [] } = await chrome.storage.sync.get({ disabledOrigins: [] });
+  pageEnabledCb.disabled = !origin;
+  pageEnabledCb.checked = !!origin && !disabledOrigins.includes(origin);
+}
+
+pageEnabledCb.onchange = async () => {
+  const origin = await currentOrigin();
+  if (!origin) return;
+  const { disabledOrigins = [] } = await chrome.storage.sync.get({ disabledOrigins: [] });
+  const next = pageEnabledCb.checked
+    ? disabledOrigins.filter((o) => o !== origin)
+    : [...new Set([...disabledOrigins, origin])];
+  await chrome.storage.sync.set({ disabledOrigins: next }); // content.js listens to this change and updates the open tabs
+};
+
+$('settings').onclick = () => { refreshPageToggle(); openModal(modal, $('settings')); };
 $('closeSettings').onclick = () => modal.classList.remove('show');
 modal.onclick = (e) => { if (e.target === modal) modal.classList.remove('show'); };
 

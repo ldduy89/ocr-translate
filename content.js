@@ -267,6 +267,7 @@
   const FONT_CAP = 0.8;
   const MAX_FONT_PX = 40; // the font size is set by the bubble (text is shrunk to fit), never above this (image px)
   const LINE_H = 1.1; // line spacing; leaves room for Vietnamese diacritics so they are not clipped
+  const MAX_BOX_SHRINK = 0.1; // the box may shrink around its text by at most 10% of its width / height
   const MIN_FONT = 9; // hard floor: below this size the text is unreadable
 
   // maxSize: maximum font size based on the original text in the image (may be absent)
@@ -1133,8 +1134,8 @@
       // Text smaller than the box (the size cap was reached): shrink the box around its centre to fit the text (never grows; not when the user resized it)
       if (!ov) {
         const t = textRect();
-        const nw = Math.min(w, t.width + 2 * mx + 2);
-        const nh = Math.min(h, t.height + 2 * my + 2);
+        const nw = Math.max(w * (1 - MAX_BOX_SHRINK), Math.min(w, t.width + 2 * mx + 2));
+        const nh = Math.max(h * (1 - MAX_BOX_SHRINK), Math.min(h, t.height + 2 * my + 2));
         if (nw < w - 1 || nh < h - 1) {
           const cx = x + w / 2, cy = y + h / 2;
           div.style.left = cx - nw / 2 + 'px';
@@ -1865,12 +1866,17 @@
 
   // Allow turning the button off: chrome.storage.sync { showImageButton: false }
   try {
-    chrome.storage.sync.get({ showImageButton: true }).then((s) => { pillsEnabled = s.showImageButton !== false; });
-    chrome.storage.onChanged.addListener((ch) => {
-      if (ch.showImageButton) {
-        pillsEnabled = ch.showImageButton.newValue !== false;
-        if (!pillsEnabled) hidePill();
-        layoutAllOverlays();
+    // Off if the global switch is off, or if this origin is in the per-page list disabledOrigins
+    const applyPillState = (s) => {
+      pillsEnabled = s.showImageButton !== false && !(s.disabledOrigins || []).includes(location.origin);
+      if (!pillsEnabled) hidePill();
+      layoutAllOverlays();
+    };
+    const PILL_KEYS = { showImageButton: true, disabledOrigins: [] };
+    chrome.storage.sync.get(PILL_KEYS).then(applyPillState);
+    chrome.storage.onChanged.addListener((ch, area) => {
+      if (area === 'sync' && (ch.showImageButton || ch.disabledOrigins)) {
+        chrome.storage.sync.get(PILL_KEYS).then(applyPillState);
       }
     });
   } catch (_) {}

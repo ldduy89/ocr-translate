@@ -43,7 +43,7 @@ const CONTEXT_VERSION = 8;                      // stored contexts of another ve
 
 // Every image / piece sent for translation is first shrunk to SEND_SCALE of its width and height (JPEG, base64).
 // Boxes come back normalized 0-1000, so the full-resolution blob kept locally is still used for drawing.
-const SEND_SCALE = 0.7;
+const SEND_SCALE = 0.8;
 async function scaledBlob(blob, scale, quality = 0.92) {
   const bmp = await createImageBitmap(blob);
   const w = Math.max(1, Math.round(bmp.width * scale));
@@ -289,6 +289,7 @@ const GEMINI_MODELS = [
   'gemini-3.1-flash-lite',
   'gemini-flash-lite-latest',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
 ];
 const CYCLE_WAIT_MS = 5000; // after a full pass through all models, wait 5s then try again
 const MAX_CYCLES = 2;
@@ -516,6 +517,28 @@ function inkBounds(data, W, raw, bg) {
   return { x0: x0 + tx0, x1: x0 + tx1 + 1, y0: y0 + ty0, y1: y0 + ty1 + 1, count, area: w * h };
 }
 
+// Joins the texts of two blocks that are being merged WITHOUT repeating what one of them already says:
+// - one text contains the other (ignoring case, spaces and punctuation): keep the longer one only
+// - the end of the first text is the start of the second (2 or more words): write the shared part once
+// - otherwise the two texts are joined with a space
+function joinNoDup(first, second) {
+  const a = String(first || '').trim(), b = String(second || '').trim();
+  if (!a) return b;
+  if (!b) return a;
+  const norm = (t) => t.toLowerCase().normalize('NFC').replace(/[\s\p{P}\p{S}]+/gu, '');
+  const na = norm(a), nb = norm(b);
+  if (!nb || na.includes(nb)) return a;
+  if (!na || nb.includes(na)) return b;
+  const wa = a.split(/\s+/), wb = b.split(/\s+/);
+  const nwa = wa.map(norm), nwb = wb.map(norm);
+  for (let k = Math.min(wa.length, wb.length) - 1; k >= 2; k--) {
+    let same = true;
+    for (let i = 0; i < k; i++) if (!nwa[wa.length - k + i] || nwa[wa.length - k + i] !== nwb[i]) { same = false; break; }
+    if (same) return wa.concat(wb.slice(k)).join(' ');
+  }
+  return `${a} ${b}`;
+}
+
 // Two blocks stacked right against each other (the same bubble cut in two by the piece boundary, or a bubble the model split in
 // two): their left and right edges are about the same, and the top of the lower one is at most MERGE_Y_GAP px below the bottom
 // of the upper one. They are merged into ONE block: boxes joined, texts joined top to bottom.
@@ -529,8 +552,8 @@ function mergeTwoItems(top, bot) {
   return {
     ...main,
     box: union(top.box, bot.box),
-    original: [top.original, bot.original].filter(Boolean).join(' '),
-    translated: [top.translated, bot.translated].filter(Boolean).join(' '),
+    original: joinNoDup(top.original, bot.original),
+    translated: joinNoDup(top.translated, bot.translated),
     raw: union(top.raw, bot.raw),
     fromBubble: !!(top.fromBubble || bot.fromBubble),
     shape: top.shape === 'ellipse' || bot.shape === 'ellipse' ? 'ellipse' : 'rect',
@@ -606,8 +629,8 @@ const OVERLAP_TOL = 0.15;
 const MERGE_TOL = 0.7;
 function mergeItems(a, c) {
   const u = (p, q) => ({ x0: Math.min(p.x0, q.x0), y0: Math.min(p.y0, q.y0), x1: Math.max(p.x1, q.x1), y1: Math.max(p.y1, q.y1) });
-  a.original = `${a.original || ''} ${c.original || ''}`.trim();
-  a.translated = `${a.translated || ''} ${c.translated || ''}`.trim();
+  a.original = joinNoDup(a.original, c.original);
+  a.translated = joinNoDup(a.translated, c.translated);
   a.box = u(a.box, c.box);
   if (a.raw && c.raw) a.raw = u(a.raw, c.raw);
   if (a.bubbleRect && c.bubbleRect) a.bubbleRect = u(a.bubbleRect, c.bubbleRect);
@@ -1346,8 +1369,8 @@ function analyzeBox(data, W, H, box) {
 // ---------- Tall image: split into equal pieces, each piece no larger than the limit ----------
 // Enable/disable cutting tall images (images > TALL_LIMIT are cut into pieces)
 const SPLIT_TALL_IMAGES = true;
-const TALL_LIMIT = 2000; // only images taller than this are cut
-const TILE_MAX = 2000;   // each piece is at most 2000 px tall
+const TALL_LIMIT = 2500; // only images taller than this are cut
+const TILE_MAX = 2500;   // each piece is at most 2500 px tall
 const CUT_SEARCH = 600;  // search for the cut line within +-600px of the midpoint
 
 // Row ranges [y0, y1] covered by white speech bubbles: large bright blobs that do not touch the left or right edge
@@ -1437,6 +1460,22 @@ function findCutRow(img, W, lo, hi, target, bubbles = []) {
     return false;
   };
   const inBubble = (y) => bubbles.some(([a, b]) => y >= a && y <= b);
+  // A bubble drawn on a white page is NOT "mixed" (its rows are almost all white), but a cut through it still crosses its outline.
+  // So a cut line is only clean when no row near it has any sharp edge crossing (outline, text stroke, panel border).
+  const crossCache = new Map();
+  const crossings = (y) => {
+    if (y < 0 || y >= H) return 0;
+    if (!crossCache.has(y)) {
+      let n = 0;
+      for (let x = 2; x < W; x += 2) if (Math.abs(lum(x, y) - lum(x - 2, y)) > 40) n++;
+      crossCache.set(y, n);
+    }
+    return crossCache.get(y);
+  };
+  const bandDirty = (y) => {
+    for (let k = -8; k <= 8; k++) if (crossings(y + k) > 0) return true;
+    return false;
+  };
   let best = Math.min(hi, Math.max(lo, target));
   let bestScore = Infinity;
   let bestDist = Infinity;
@@ -1452,7 +1491,36 @@ function findCutRow(img, W, lo, hi, target, bubbles = []) {
       best = y;
     }
   }
-  return { y: best, mixed: bandMixed(best) || inBubble(best) };
+  return { y: best, mixed: bandMixed(best) || inBubble(best) || bandDirty(best) };
+}
+
+const MIN_PIECE = 500;      // no piece shorter than this (px)
+const MAX_EXTRA_PIECES = 2; // extra pieces allowed when the cut lines cannot find a clean gap with the minimum number of pieces
+
+// Chooses the n-1 cut lines for n pieces. dirty = how many cut lines could not find a clean gap.
+function planCuts(img, W, H, n, bubbles) {
+  const cuts = [0];
+  let dirty = 0;
+  for (let i = 1; i < n; i++) {
+    const prev = cuts[cuts.length - 1];
+    const target = Math.round((H * i) / n);
+    // The current piece <= TILE_MAX, and the remainder can still be split into (n - i) pieces <= TILE_MAX
+    const rest = H - (n - i) * MIN_PIECE; // the last cut must leave room for the remaining pieces
+    const lo = Math.max(prev + MIN_PIECE, target - CUT_SEARCH, H - (n - i) * TILE_MAX);
+    const hi = Math.min(rest, H - 1, target + CUT_SEARCH, prev + TILE_MAX);
+    let r = findCutRow(img, W, Math.min(lo, hi), hi, target, bubbles);
+    if (r.mixed) {
+      // Nothing clean near the midpoint: search the whole range that still keeps every piece <= TILE_MAX
+      const wlo = Math.max(prev + MIN_PIECE, H - (n - i) * TILE_MAX);
+      const whi = Math.min(rest, H - 1, prev + TILE_MAX);
+      const r2 = findCutRow(img, W, Math.min(wlo, whi), whi, target, bubbles);
+      if (!r2.mixed) r = r2;
+      else dirty++;
+    }
+    cuts.push(r.y);
+  }
+  cuts.push(H);
+  return { cuts, dirty };
 }
 
 // Cut one image into JPEG pieces. Keep only the compressed pieces; the full-image pixels are released right after cutting.
@@ -1469,27 +1537,18 @@ async function cutToTiles(blob, mime) {
   bitmap.close();
   const img = full.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
   const bubbles = bubbleRowRanges(img, W, H);
-  // Number of pieces: enough pieces so that each one is <= TILE_MAX px
-  const n = Math.ceil(H / TILE_MAX);
-  const cuts = [0];
-  for (let i = 1; i < n; i++) {
-    const prev = cuts[cuts.length - 1];
-    const target = Math.round((H * i) / n);
-    // The current piece <= TILE_MAX, and the remainder can still be split into (n - i) pieces <= TILE_MAX
-    const lo = Math.max(prev + 1, target - CUT_SEARCH, H - (n - i) * TILE_MAX);
-    const hi = Math.min(H - 1, target + CUT_SEARCH, prev + TILE_MAX);
-    let r = findCutRow(img, W, Math.min(lo, hi), hi, target, bubbles);
-    if (r.mixed) {
-      // Nothing free near the midpoint: search the whole range that still keeps every piece <= TILE_MAX
-      const wlo = Math.max(prev + 1, H - (n - i) * TILE_MAX);
-      const whi = Math.min(H - 1, prev + TILE_MAX);
-      const r2 = findCutRow(img, W, Math.min(wlo, whi), whi, target, bubbles);
-      if (!r2.mixed) r = r2;
-      else console.warn(`[CUT] không có dòng cắt nào tránh được bong bóng (khoảng ${wlo}..${whi}), cắt tại ${r.y}`);
-    }
-    cuts.push(r.y);
+  // Number of pieces: at least enough so that each one is <= TILE_MAX px. When H is just under a multiple of TILE_MAX the pieces have
+  // almost no slack (e.g. 19160px in 10 pieces leaves only 840px in total), so the cut lines cannot move to a clean gap and go through
+  // bubbles. In that case one more piece (up to MAX_EXTRA_PIECES) gives the cuts room.
+  const n0 = Math.ceil(H / TILE_MAX);
+  let plan = null;
+  for (let extra = 0; extra <= MAX_EXTRA_PIECES; extra++) {
+    const cand = planCuts(img, W, H, n0 + extra, bubbles);
+    if (!plan || cand.dirty < plan.dirty) plan = cand;
+    if (cand.dirty === 0) break;
+    if (extra < MAX_EXTRA_PIECES) console.warn(`[CUT] ${cand.dirty} đường cắt chưa sạch với ${n0 + extra} mảnh, thử ${n0 + extra + 1} mảnh`);
   }
-  cuts.push(H);
+  const cuts = plan.cuts;
   const tiles = [];
   for (let i = 0; i < cuts.length - 1; i++) {
     const y0 = cuts[i];

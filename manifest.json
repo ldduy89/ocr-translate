@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Image Translate",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Chuột phải vào ảnh hoặc bấm nút trên ảnh để đọc và dịch chữ bằng Gemini.",
   "permissions": [
     "storage",
