@@ -198,8 +198,13 @@
   // Font for the subtitle text. The user picks it in Settings (saved in chrome.storage.sync as subFont).
   // "manga" uses the bundled Anime Ace 3 BB Italic file; "system" uses the page's default fonts.
   const FONT_OPTIONS = {
-    manga:  { family: 'MangaSubFont, system-ui, "Segoe UI", Roboto, sans-serif', file: 'fonts/AnimeAce3BB-Italic.ttf', name: 'MangaSubFont' },
-    system: { family: 'system-ui, "Segoe UI", Roboto, sans-serif', file: null },
+    manga:     { label: 'Manga',           family: 'MangaSubFont, system-ui, "Segoe UI", Roboto, sans-serif', file: 'fonts/AnimeAce3BB-Italic.ttf', name: 'MangaSubFont' },
+    bangers:   { label: 'Bangers (comic)', family: 'SubBangers, system-ui, "Segoe UI", sans-serif',           file: 'fonts/Bangers-Regular.ttf',    name: 'SubBangers' },
+    patrick:   { label: 'Patrick Hand',    family: 'SubPatrickHand, system-ui, "Segoe UI", sans-serif',       file: 'fonts/PatrickHand-Regular.ttf', name: 'SubPatrickHand' },
+    bevietnam: { label: 'Be Vietnam Pro',  family: 'SubBeVietnamPro, system-ui, "Segoe UI", sans-serif',      file: 'fonts/BeVietnamPro-Bold.ttf',  name: 'SubBeVietnamPro' },
+    nunito:    { label: 'Nunito',          family: 'SubNunito, system-ui, "Segoe UI", sans-serif',            file: 'fonts/Nunito-Variable.ttf',    name: 'SubNunito' },
+    roboto:    { label: 'Roboto',          family: 'SubRoboto, system-ui, "Segoe UI", sans-serif',            file: 'fonts/Roboto-Variable.ttf',    name: 'SubRoboto' },
+    system:    { label: 'Hệ thống',        family: 'system-ui, "Segoe UI", Roboto, sans-serif', file: null },
   };
   let FONT_FAMILY = FONT_OPTIONS.manga.family; // used for measuring, drawing and the text boxes
   let subFontId = 'manga'; // id of the font chosen in Settings
@@ -500,6 +505,7 @@
     box.style.color = (st && st.color) || box.dataset.defColor || '#000000';
     box.style.fontWeight = (st && st.weight) || '400';
     box.style.fontStyle = st && st.italic ? 'italic' : 'normal';
+    box.style.background = (st && st.bg) || box.dataset.defBg || 'transparent'; // user-picked fill, else the image's own colour
   }
 
   // Double-click a translated box: edit its text and style. A toolbar above the box changes font, colour, weight and italic.
@@ -617,7 +623,7 @@
       return wrap;
     };
 
-    const fontSel = mkDropdown([['manga', 'Manga'], ['system', 'Hệ thống']], st.font || subFontId, (v) => {
+    const fontSel = mkDropdown(Object.keys(FONT_OPTIONS).map((k) => [k, FONT_OPTIONS[k].label]), st.font || subFontId, (v) => {
       setStyle({ font: v });
       ensureFont(v).then(() => styleBox(box, st)); // the file may still be loading
       box.focus();
@@ -677,6 +683,50 @@
     });
     color.append(colorA, colorBar, colorInput);
 
+    // Background colour: a swatch in the current fill; the whole control opens the colour picker. The reset button returns to the image's colour.
+    const bgInput = document.createElement('input');
+    bgInput.type = 'color';
+    const currentBg = () => st.bg || box.dataset.defBg || '#ffffff';
+    bgInput.value = currentBg();
+    Object.assign(bgInput.style, {
+      all: 'initial', position: 'absolute', left: '0', top: '0', width: '100%', height: '100%',
+      margin: '0', padding: '0', border: '0', opacity: '0', cursor: 'pointer',
+    });
+    const bgCtl = document.createElement('div');
+    const bgSwatch = document.createElement('span');
+    Object.assign(bgSwatch.style, {
+      all: 'initial', display: 'block', width: '14px', height: '14px', borderRadius: '3px',
+      border: '1px solid #8a919e', background: currentBg(),
+    });
+    Object.assign(bgCtl.style, {
+      all: 'initial', position: 'relative', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      boxSizing: 'border-box', width: '26px', height: '26px', margin: '0', borderRadius: '6px',
+      border: '1px solid #3a3f4b', background: '#1e2228', cursor: 'pointer',
+    });
+    bgCtl.title = 'Màu nền';
+    bgCtl.append(bgSwatch, bgInput);
+    bgInput.addEventListener('input', () => {
+      setStyle({ bg: bgInput.value });
+      bgSwatch.style.background = bgInput.value;
+    });
+
+    const bgReset = document.createElement('button');
+    bgReset.type = 'button';
+    bgReset.textContent = '↺';
+    bgReset.title = 'Dùng màu nền gốc';
+    Object.assign(bgReset.style, {
+      all: 'initial', display: 'inline-block', boxSizing: 'border-box', width: '26px', height: '26px',
+      margin: '0', borderRadius: '6px', border: '1px solid #3a3f4b', cursor: 'pointer', textAlign: 'center',
+      lineHeight: '24px', font: '700 14px system-ui,sans-serif', background: '#1e2228', color: '#dcdfe4',
+    });
+    bgReset.addEventListener('mousedown', (ev) => ev.preventDefault());
+    bgReset.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      setStyle({ bg: null });
+      bgInput.value = currentBg();
+      bgSwatch.style.background = currentBg();
+    });
+
     const italicBtn = document.createElement('button');
     italicBtn.type = 'button';
     italicBtn.textContent = 'I';
@@ -698,7 +748,7 @@
       paintItalic();
     });
 
-    tb.append(fontSel, shapeSel, boldBtn, italicBtn, color);
+    tb.append(fontSel, shapeSel, boldBtn, italicBtn, color, bgCtl, bgReset);
     entry.layer.appendChild(tb);
     // Above the box, or below it when there is no room above
     const bx = parseFloat(box.style.left), by = parseFloat(box.style.top), bh = parseFloat(box.style.height);
@@ -1106,6 +1156,8 @@
       // 40px cap only for round/oval bubbles (ellipse); rectangular boxes have no cap, the size is fitted to the box
       const cap = it.shape === 'ellipse' ? MAX_FONT_PX * sy : 0;
       div.dataset.defColor = it.textHex || '#000000';
+      div.dataset.defBg = '#' + [it.bg.r, it.bg.g, it.bg.b]
+        .map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
       div.dataset.defShape = it.shape === 'ellipse' ? 'ellipse' : 'rect';
       styleBox(div, entry.boxStyles && entry.boxStyles[idx]);
       // Rotation and tilt from Gemini, turned around the centre of the box
@@ -1339,7 +1391,7 @@
     shown: '✓ Bản dịch',
     hidden: 'Xem bản dịch',
   };
-  const BTN_MIN = 120;           // applies only to images at least 120px in each dimension
+  const BTN_MIN = 500;           // the image button shows only on images at least 500px wide AND tall
   const HIDE_DELAY = 150;        // ms to wait before hiding the button when the mouse leaves the image
   const pendingUrls = new Set(); // images being translated with the button
   let pillHost = null;
@@ -1773,7 +1825,7 @@
     const key = imgKey(img);
     if (!key || !/^(https?:|data:image\/|blob:)/.test(key)) return false;
     const r = img.getBoundingClientRect();
-    return r.width >= BTN_MIN && r.height >= BTN_MIN && img.naturalWidth >= BTN_MIN;
+    return r.width >= BTN_MIN && r.height >= BTN_MIN && img.naturalWidth >= BTN_MIN && img.naturalHeight >= BTN_MIN;
   }
 
   function showPillFor(img) {

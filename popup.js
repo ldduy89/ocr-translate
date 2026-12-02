@@ -201,7 +201,15 @@ function openModal(modalEl, fromBtn) {
 }
 
 // ---------- Subtitle font: same picker as the target language ----------
-const SUB_FONTS = [['manga', 'Anime Ace 3 BB (manga)'], ['system', 'Mặc định (hệ thống)']];
+const SUB_FONTS = [
+  ['manga', 'Anime Ace 3 BB (manga)'],
+  ['bangers', 'Bangers (comic)'],
+  ['patrick', 'Patrick Hand'],
+  ['bevietnam', 'Be Vietnam Pro'],
+  ['nunito', 'Nunito'],
+  ['roboto', 'Roboto'],
+  ['system', 'Mặc định (hệ thống)'],
+];
 const fontBox = $('fontBox');
 const fontInput = $('fontInput');
 const fontList = $('fontList');
