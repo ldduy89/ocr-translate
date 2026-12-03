@@ -333,11 +333,42 @@ $('acctId').addEventListener('click', async () => {
   } catch { /* ignore */ }
 });
 
+// Google profile photo: fetched once per signed-in email, then painted into the chip and the account modal
+let avatarEmail = '';
+let avatarUrl = '';
+let avatarLoading = false;
+const chipAvatarDefault = $('userAv').innerHTML; // the static user icon, shown when signed out or the photo fails
+
+function paintAvatar(el, url, fallback) {
+  el.textContent = '';
+  if (url) {
+    const img = new Image();
+    img.alt = '';
+    img.referrerPolicy = 'no-referrer';
+    img.onerror = () => fallback(el);
+    img.src = url;
+    el.append(img);
+  } else {
+    fallback(el);
+  }
+}
+
 function renderAccount() {
   const u = account && account.user;
   $('userBtn').title = u ? `${u.email}: còn ${u.credits} lượt dịch (miễn phí ${u.credits_free ?? 0}, đã mua ${u.credits_paid ?? 0})` : 'Đăng nhập Google';
   const initial = u ? String(u.name || u.email || '?').trim().charAt(0).toUpperCase() : '?';
-  $('acctAvatar').textContent = initial || '?';
+  if (!u) { avatarEmail = ''; avatarUrl = ''; }
+  else if (avatarEmail !== u.email && !avatarLoading) {
+    avatarLoading = true;
+    const email = u.email;
+    Account.picture().then((url) => { avatarEmail = email; avatarUrl = url || ''; }).catch(() => { avatarEmail = email; avatarUrl = ''; })
+      .finally(() => { avatarLoading = false; renderAccount(); });
+  }
+  const url = u && avatarEmail === u.email ? avatarUrl : '';
+  $('userCredits').textContent = u ? String(u.credits) : '–';
+  $('userCredits').classList.toggle('zero', !!u && !(u.credits > 0));
+  paintAvatar($('userAv'), url, (el) => { el.innerHTML = chipAvatarDefault; });
+  paintAvatar($('acctAvatar'), url, (el) => { el.textContent = initial || '?'; });
   $('acctName').textContent = u ? (u.name || u.email) : 'Chưa đăng nhập';
   $('acctEmail').textContent = u ? u.email : '';
   const idEl = $('acctId');

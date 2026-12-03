@@ -136,12 +136,39 @@ const Account = (() => {
     } catch { /* ignore */ }
   }
 
+  // Google profile photo. The server only keeps the name, so read it straight from Google with the token Chrome holds
+  // (scope userinfo.profile is already in the manifest). Cached per email for a week; returns '' if unavailable.
+  const PIC_KEY = 'accountPicture'; // chrome.storage.local: { email, url, ts }
+  const PIC_TTL = 7 * 24 * 3600 * 1000;
+  async function picture() {
+    const acc = await load();
+    if (!acc || !acc.user) return '';
+    const email = acc.user.email;
+    const cached = (await chrome.storage.local.get({ [PIC_KEY]: null }))[PIC_KEY];
+    if (cached && cached.email === email && cached.url && Date.now() - cached.ts < PIC_TTL) return cached.url;
+    try {
+      const t = await googleToken(false);
+      if (!t) return (cached && cached.email === email && cached.url) || '';
+      const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${t}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) return (cached && cached.email === email && cached.url) || '';
+      const url = String((await res.json()).picture || '');
+      await chrome.storage.local.set({ [PIC_KEY]: { email, url, ts: Date.now() } });
+      return url;
+    } catch {
+      return (cached && cached.email === email && cached.url) || '';
+    }
+  }
+
   async function logout() {
     try {
       const t = await googleToken(false);
       if (t) await chrome.identity.removeCachedAuthToken({ token: t });
     } catch { /* ignore */ }
     await save(null);
+    await chrome.storage.local.remove(PIC_KEY);
   }
 
   async function geminiKey() {
@@ -149,5 +176,5 @@ const Account = (() => {
     return (acc && acc.user && acc.user.gemini_key) || '';
   }
 
-  return { load, login, refresh, require, charge, refund, logout, geminiKey };
+  return { load, login, refresh, require, charge, refund, logout, geminiKey, picture };
 })();
