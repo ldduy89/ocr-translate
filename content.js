@@ -1127,7 +1127,7 @@
               if (Math.sqrt(er * er + eg * eg + eb * eb) > 30) nonBg[i] = 1;
               if (hasInkC) {
                 const lr = d[o] - cr, lg = d[o + 1] - cg, lb = d[o + 2] - cb;
-                if (Math.sqrt(lr * lr + lg * lg + lb * lb) <= 90) { seed[i] = 1; seeds++; }
+                if (Math.sqrt(lr * lr + lg * lg + lb * lb) <= 150) { seed[i] = 1; seeds++; }
               }
             }
           }
@@ -1185,7 +1185,7 @@
           if (hasInk) {
             // letters are the colour Gemini gave them; the background, the white outline and the artwork are far from it
             const er = d[o] - ir, eg = d[o + 1] - ig, eb = d[o + 2] - ib;
-            if (Math.sqrt(er * er + eg * eg + eb * eb) <= 90) ink[y * rw + x] = 1;
+            if (Math.sqrt(er * er + eg * eg + eb * eb) <= 150) ink[y * rw + x] = 1;
           } else {
             const dr = d[o] - bg.r, dg = d[o + 1] - bg.g, db = d[o + 2] - bg.b;
             if (Math.sqrt(dr * dr + dg * dg + db * db) > 60) ink[y * rw + x] = 1;
@@ -1223,7 +1223,7 @@
         if (Math.sqrt(wr * wr + wg * wg + wb * wb) <= 40) return true; // white (or black) outline
         if (!hasInk) return false;
         const er = d[o] - ir, eg = d[o + 1] - ig, eb = d[o + 2] - ib;
-        return Math.sqrt(er * er + eg * eg + eb * eb) <= 90; // letter colour
+        return Math.sqrt(er * er + eg * eg + eb * eb) <= 150; // letter colour
       };
       let mask = dilateIn(ink, 2); // 2 px: the anti-aliased band between the letters and their outline
       {
