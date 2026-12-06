@@ -43,7 +43,7 @@ const CONTEXT_VERSION = 8;                      // stored contexts of another ve
 
 // Every image / piece sent for translation is first shrunk to SEND_SCALE of its width and height (JPEG, base64).
 // Boxes come back normalized 0-1000, so the full-resolution blob kept locally is still used for drawing.
-const SEND_SCALE = 0.8;
+const SEND_SCALE = 0.7;
 async function scaledBlob(blob, scale, quality = 0.92) {
   const bmp = await createImageBitmap(blob);
   const w = Math.max(1, Math.round(bmp.width * scale));
@@ -289,7 +289,6 @@ const GEMINI_MODELS = [
   'gemini-3.1-flash-lite',
   'gemini-flash-lite-latest',
   'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
 ];
 const CYCLE_WAIT_MS = 5000; // after a full pass through all models, wait 5s then try again
 const MAX_CYCLES = 2;
@@ -973,9 +972,10 @@ function countReminder(n) {
 
 const BATCH_MAX_IMAGES = 10; // 10 images per request
 const PARALLEL_REQUESTS = 3; // number of requests running at the same time (Promise.all)
+const SPLIT_DEPTH = 2; // if Gemini returns fewer entries than images sent, split the batch in two requests (run together) up to this many levels deep
 const BATCH_PAUSE_MS = 3000; // pause after each group of requests before sending the next group
 const BATCH_MAX_BYTES = 10 * 1024 * 1024;
-const LAST_ROUND = 3; // round 1 for all images; rounds 2 and 3 only for images still empty or failed
+const LAST_ROUND = 3; // round 1 for all images; rounds 2 and 3 only retry images whose request failed (empty images are not rechecked)
 
 // Load an image as a Blob. Blob images can only be read in the page that created them,
 // so ask the content script to read them and send back a data URL.
@@ -1064,10 +1064,11 @@ Many consecutive images may contain no text at all (just artwork or empty space)
   const batchErrors = []; // images in a round-1 batch that failed with a request error
   const tallErrors = []; // tall images that errored
   const tallEmpty = []; // tall images where the model returned no blocks
-  const RECHECK_HINT = 'Some of these images were reported as having no text in a previous pass. Check each one again. Return blocks only for text that is actually printed in THAT image, with exact boxes; do not guess or invent text. If an image truly has no readable text, return an empty "blocks" array for it.';
+  const RETRY_HINT = 'This request is sent again after an earlier request failed. Return blocks only for text that is actually printed in THAT image, with exact boxes; do not guess or invent text. If an image truly has no readable text, return an empty "blocks" array for it.';
 
-  // Send one group of images in one request; return a blocks array per image (null = missing)
-  const askBatch = async (imgs, hint) => {
+  // Send one group of images in one request; return a blocks array per image (null = missing).
+  // If Gemini returns fewer entries than images sent, split the group into two requests sent together, up to SPLIT_DEPTH levels.
+  const askBatch = async (imgs, hint, depth = 0) => {
     const ctx = contextBlockFor(imgs.map((img, i) => ({ label: String(i), srcUrl: img.srcUrl })));
     const parts = [{ text: ctx + prompt + countReminder(imgs.length) + (hint ? '\n' + hint : '') }];
     for (let i = 0; i < imgs.length; i++) {
@@ -1081,7 +1082,17 @@ Many consecutive images may contain no text at all (just artwork or empty space)
       generationConfig: { responseMimeType: 'application/json', temperature: 0 },
     });
     const result = await geminiRotate(apiKey, body, parseJsonText);
-    return mapImageResults(result, imgs.length);
+    const mapped = mapImageResults(result, imgs.length);
+    const count = mapped.filter((x) => x !== null).length;
+    if (count === imgs.length || imgs.length < 2 || depth >= SPLIT_DEPTH) return mapped;
+    console.warn(`[OCR] lô kiểm tra lại: gửi ${imgs.length} ảnh nhưng nhận ${count}, tách thành 2 request song song`);
+    const mid = Math.ceil(imgs.length / 2);
+    const [a, b] = await Promise.all([
+      askBatch(imgs.slice(0, mid), hint, depth + 1),
+      askBatch(imgs.slice(mid), hint, depth + 1),
+    ]);
+    // Images the halves did not return keep the answer of this request
+    return [...a, ...b].map((x, i) => (x !== null ? x : mapped[i]));
   };
 
   // Build the boxes and draw the translation for one image
@@ -1147,7 +1158,7 @@ Many consecutive images may contain no text at all (just artwork or empty space)
   // failed: images whose request errored (network, quota, broken JSON); not counted toward the threshold
   const runRecheckRound = async (imgs, round) => {
     const empty = [], failed = [];
-    await askParallel(makeGroups(imgs), RECHECK_HINT, async (res) => {
+    await askParallel(makeGroups(imgs), RETRY_HINT, async (res) => {
       for (const { g: group, perImage, err } of res) {
         if (err) {
           console.error(`[OCR] lô kiểm tra lại (vòng ${round}) lỗi`, err);
@@ -1217,10 +1228,12 @@ Many consecutive images may contain no text at all (just artwork or empty space)
   await geminiTallBatch(loaded.filter((x) => !x.blank), apiKey, targetLang, onImageDone);
 
   // Round 1 runs for all images above. Then recheck images still empty or failed: rounds 2 and 3 only
+  // Only images whose request failed are sent again. Images Gemini answered with no text stay empty (no recheck).
   for (let round = 2; round <= LAST_ROUND; round++) {
-    const work = [...emptyImgs, ...failedImgs];
-    if (!work.length || stopRequested()) break;
-    ({ empty: emptyImgs, failed: failedImgs } = await runRecheckRound(work, round));
+    if (!failedImgs.length || stopRequested()) break;
+    const { empty, failed } = await runRecheckRound(failedImgs, round);
+    emptyImgs = [...emptyImgs, ...empty];
+    failedImgs = failed;
   }
 
   // Summary: each image falls into exactly one group
@@ -1228,7 +1241,7 @@ Many consecutive images may contain no text at all (just artwork or empty space)
   const notDrawn = (arr) => [...new Set(arr.map((x) => (typeof x === 'string' ? x : x.srcUrl)))].filter((u) => !drawn.has(u));
   const groups = [
     ['có khối từ model nhưng không vẽ được', [...new Set(undrawn.map((u) => u.url))].filter((u) => !drawn.has(u))],
-    ['model trả rỗng sau khi thử hết các vòng', notDrawn(emptyImgs)],
+    ['model trả rỗng (không có chữ)', notDrawn(emptyImgs)],
     ['lỗi yêu cầu, không thử lại được', notDrawn([...failedImgs, ...batchErrors])],
     ['ảnh trống (bỏ qua)', notDrawn(loaded.filter((x) => x.blank))],
     ['ảnh rất cao: model trả rỗng', notDrawn(tallEmpty)],
@@ -1712,7 +1725,7 @@ Many pieces may contain no text at all (just artwork or empty space): that is no
 // Process several tall images: cut each into pieces and queue them. When TALL_BATCH_PIECES pieces are ready, send one request,
 // keep the remainder to combine with the next image. When all pieces of an image are done, call onDone(that image's result)
 // right away, without waiting for other images. Return [{ img, items, width, height, error }] in imgs order.
-const TALL_BATCH_PIECES = 10; // each request groups at most 10 tall-image pieces; an image with more pieces is sent in several requests
+const TALL_BATCH_PIECES = 10; // each request groups at most 10 pieces; an image with more pieces is sent in several requests
 async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
   // gi = the image's order in the whole run; piece labels are gi_i so the same piece always has the same label in every batch
   const recs = imgs.map((img, gi) => ({ img, gi, W: 0, H: 0, tiles: [], all: [], raw: [], error: null, pending: 0, result: null }));
@@ -1733,6 +1746,23 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
     if (onDone) await onDone(rec.result);
   };
 
+  // Send pieces in one request. If Gemini returns fewer entries than pieces sent, split the pieces into two halves,
+  // send both with Promise.all, and merge the answers. Each half is split again the same way, up to SPLIT_DEPTH levels.
+  // Any piece still missing afterwards is re-sent alone by the caller.
+  const fetchPiecesSplit = async (pieces, depth) => {
+    const res = await callGeminiPieces(apiKey, pieces, targetLang);
+    if (res.size === pieces.length || pieces.length < 2 || depth >= SPLIT_DEPTH) return res;
+    console.warn(`[TILE] gửi ${pieces.length} đoạn nhưng nhận ${res.size}, tách thành 2 request song song`);
+    const mid = Math.ceil(pieces.length / 2);
+    const [a, b] = await Promise.all([
+      fetchPiecesSplit(pieces.slice(0, mid), depth + 1),
+      fetchPiecesSplit(pieces.slice(mid), depth + 1),
+    ]);
+    const merged = new Map([...res, ...a, ...b]);
+    merged.meta = new Map([...(res.meta || []), ...(a.meta || []), ...(b.meta || [])]);
+    return merged;
+  };
+
   // Send one batch of pieces in one request; any piece the model does not return is re-sent alone
   const flush = async (batch) => {
     const live = batch.filter((p) => !p.rec.error);
@@ -1750,7 +1780,8 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
             base64: sent.data,
           });
         }
-        const byLabel = await callGeminiPieces(apiKey, pieces, targetLang);
+        // Gemini sometimes returns fewer entries than pieces sent (e.g. 9 for 10): split the batch into two requests sent together
+        const byLabel = await fetchPiecesSplit(pieces, 0);
         const asked = pieces.map((pc) => pc.label);
         const got = [...byLabel.keys()];
         console.log(`[TILE] lô: gửi ${asked.join(' ')} | nhận ${got.join(' ') || '(không có)'}`);
