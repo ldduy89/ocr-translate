@@ -734,3 +734,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 loadAccount();
 loadImages();
+
+// ---------- Xoá chữ gốc trong text_box ----------
+const eraseTextCb = document.getElementById('eraseTextCb');
+chrome.storage.sync.get({ eraseText: false }).then((st) => { eraseTextCb.checked = !!st.eraseText; });
+eraseTextCb.onchange = () => chrome.storage.sync.set({ eraseText: eraseTextCb.checked });

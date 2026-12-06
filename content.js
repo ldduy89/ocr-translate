@@ -482,6 +482,7 @@
       // Save the new geometry as fractions of the image, then rebuild the text so it fits the new size
       entry.boxOverrides = entry.boxOverrides || {};
       entry.boxOverrides[idx] = { x: cur.x / LW, y: cur.y / LH, w: cur.w / LW, h: cur.h / LH };
+      invalidateErase(entry);
       entry.sizeKey = '';
       layoutOverlay(entry);
       refreshSelection();
@@ -686,7 +687,9 @@
     // Background colour: a swatch in the current fill; the whole control opens the colour picker. The reset button returns to the image's colour.
     const bgInput = document.createElement('input');
     bgInput.type = 'color';
-    const currentBg = () => st.bg || box.dataset.defBg || '#ffffff';
+    const isNoBg = () => st.bg === 'transparent';
+    const CHECKER = 'repeating-conic-gradient(#8a919e 0 25%, #ffffff 0 50%) 50% / 8px 8px';
+    const currentBg = () => (st.bg && st.bg !== 'transparent' ? st.bg : box.dataset.defBg || '#ffffff');
     bgInput.value = currentBg();
     Object.assign(bgInput.style, {
       all: 'initial', position: 'absolute', left: '0', top: '0', width: '100%', height: '100%',
@@ -696,7 +699,7 @@
     const bgSwatch = document.createElement('span');
     Object.assign(bgSwatch.style, {
       all: 'initial', display: 'block', width: '14px', height: '14px', borderRadius: '3px',
-      border: '1px solid #8a919e', background: currentBg(),
+      border: '1px solid #8a919e', background: isNoBg() ? CHECKER : currentBg(),
     });
     Object.assign(bgCtl.style, {
       all: 'initial', position: 'relative', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
@@ -708,6 +711,7 @@
     bgInput.addEventListener('input', () => {
       setStyle({ bg: bgInput.value });
       bgSwatch.style.background = bgInput.value;
+      paintNoBg();
     });
 
     const bgReset = document.createElement('button');
@@ -725,6 +729,32 @@
       setStyle({ bg: null });
       bgInput.value = currentBg();
       bgSwatch.style.background = currentBg();
+      paintNoBg();
+    });
+
+    // Remove the background: the box becomes transparent, only the text is shown. Click again to bring a colour back.
+    const noBgBtn = document.createElement('button');
+    noBgBtn.type = 'button';
+    noBgBtn.textContent = '∅';
+    noBgBtn.title = 'Bỏ màu nền (khung trong suốt)';
+    Object.assign(noBgBtn.style, {
+      all: 'initial', display: 'inline-block', boxSizing: 'border-box', width: '26px', height: '26px',
+      margin: '0', borderRadius: '6px', border: '1px solid #3a3f4b', cursor: 'pointer', textAlign: 'center',
+      lineHeight: '24px', font: '700 14px system-ui,sans-serif',
+    });
+    const paintNoBg = () => {
+      const on = isNoBg();
+      noBgBtn.style.background = on ? '#4da3ff' : '#1e2228';
+      noBgBtn.style.color = on ? '#fff' : '#dcdfe4';
+      bgSwatch.style.background = on ? CHECKER : currentBg();
+    };
+    paintNoBg();
+    noBgBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+    noBgBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      setStyle({ bg: isNoBg() ? null : 'transparent' });
+      bgInput.value = currentBg();
+      paintNoBg();
     });
 
     const italicBtn = document.createElement('button');
@@ -748,7 +778,7 @@
       paintItalic();
     });
 
-    tb.append(fontSel, shapeSel, boldBtn, italicBtn, color, bgCtl, bgReset);
+    tb.append(fontSel, shapeSel, boldBtn, italicBtn, color, bgCtl, bgReset, noBgBtn);
     entry.layer.appendChild(tb);
     // Above the box, or below it when there is no room above
     const bx = parseFloat(box.style.left), by = parseFloat(box.style.top), bh = parseFloat(box.style.height);
@@ -862,6 +892,7 @@
     const id = 'a' + entry.addedSeq;
     entry.addedBoxes = [...(entry.addedBoxes || []), { id }];
     entry.boxOverrides = { ...(entry.boxOverrides || {}), [id]: { x: r.x / W, y: r.y / H, w: r.w / W, h: r.h / H } };
+    invalidateErase(entry);
     entry.sizeKey = '';
     layoutOverlay(entry);
     selectBox(entry, id);
@@ -986,6 +1017,7 @@
     if (isAddedBox(entry, idx)) { removeAddedBox(entry, idx); entry.sizeKey = ''; layoutOverlay(entry); return; }
     entry.deletedBoxes = entry.deletedBoxes || {};
     entry.deletedBoxes[idx] = true;
+    invalidateErase(entry);
     if (selected && selected.entry === entry && selected.idx === idx) deselectBox();
     entry.sizeKey = '';
     layoutOverlay(entry);
@@ -1031,6 +1063,155 @@
     }
     entry.sizeKey = '';
     return true;
+  }
+
+  // ---------- Xoá chữ gốc trong text_box (tuỳ chọn trong Cài đặt: eraseText) ----------
+  // Chỉ dùng toạ độ text_box (item.raw, px của ảnh gốc) và màu nền của Gemini (item.bg).
+  let eraseText = false;
+  // The setting is read asynchronously: pages already shown must be laid out again once it is known
+  chrome.storage.sync.get({ eraseText: false }).then((st) => {
+    eraseText = !!st.eraseText;
+    for (const e of overlayEntries.values()) layoutOverlay(e);
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'sync' || !changes.eraseText) return;
+    eraseText = !!changes.eraseText.newValue;
+    for (const e of overlayEntries.values()) {
+      e.erasedCanvas = null;
+      e.erasedShown = null;
+      if (eraseText) relayoutAfterErase(e);
+      else layoutOverlay(e);
+    }
+  });
+
+  // Erase the letters inside each text box: pixels far from the box background are letters;
+  // they are filled by relaxing toward the surrounding pixels, so shading and borders outside the letters stay.
+  function eraseTextInCanvas(ctx, regions, W, H) {
+    for (const reg of regions) {
+      const b = reg, bg = reg.bg;
+      if (!b || !bg) continue;
+      const x0 = Math.max(0, Math.floor(b.x0)), y0 = Math.max(0, Math.floor(b.y0));
+      const x1 = Math.min(W, Math.ceil(b.x1)), y1 = Math.min(H, Math.ceil(b.y1));
+      if (x1 - x0 < 2 || y1 - y0 < 2) continue;
+      const pad = 3; // ring used for the boundary values
+      const rx0 = Math.max(0, x0 - pad), ry0 = Math.max(0, y0 - pad);
+      const rx1 = Math.min(W, x1 + pad), ry1 = Math.min(H, y1 + pad);
+      const rw = rx1 - rx0, rh = ry1 - ry0;
+      const id = ctx.getImageData(rx0, ry0, rw, rh);
+      const d = id.data;
+      const n = rw * rh;
+      const ink = new Uint8Array(n);
+      for (let y = y0 - ry0; y < y1 - ry0; y++) {
+        for (let x = x0 - rx0; x < x1 - rx0; x++) {
+          const o = (y * rw + x) * 4;
+          const dr = d[o] - bg.r, dg = d[o + 1] - bg.g, db = d[o + 2] - bg.b;
+          if (Math.sqrt(dr * dr + dg * dg + db * db) > 60) ink[y * rw + x] = 1;
+        }
+      }
+      // grow the letters by 1 px to cover their anti-aliased edges
+      const mask = new Uint8Array(n);
+      for (let y = 0; y < rh; y++) {
+        for (let x = 0; x < rw; x++) {
+          if (!ink[y * rw + x]) continue;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx, yy = y + dy;
+            if (xx >= 0 && yy >= 0 && xx < rw && yy < rh) mask[yy * rw + xx] = 1;
+          }
+        }
+      }
+      const todo = [];
+      for (let i = 0; i < n; i++) if (mask[i]) todo.push(i);
+      if (!todo.length) continue;
+      const bgc = [bg.r, bg.g, bg.b];
+      const val = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) val[i * 3 + c] = mask[i] ? bgc[c] : d[i * 4 + c];
+      for (let iter = 0; iter < 200; iter++) {
+        let maxChange = 0;
+        for (const i of todo) {
+          const x = i % rw, y = (i - x) / rw;
+          const nb = [];
+          if (x > 0) nb.push(i - 1);
+          if (x < rw - 1) nb.push(i + 1);
+          if (y > 0) nb.push(i - rw);
+          if (y < rh - 1) nb.push(i + rw);
+          for (let c = 0; c < 3; c++) {
+            let s = 0;
+            for (const j of nb) s += val[j * 3 + c];
+            const nv = s / nb.length;
+            maxChange = Math.max(maxChange, Math.abs(nv - val[i * 3 + c]));
+            val[i * 3 + c] = nv;
+          }
+        }
+        if (maxChange < 0.5) break;
+      }
+      for (const i of todo) for (let c = 0; c < 3; c++) d[i * 4 + c] = Math.round(val[i * 3 + c]);
+      ctx.putImageData(id, rx0, ry0);
+    }
+  }
+
+  // The box as it is drawn on the page, in px of the original image (follows the user's move/resize)
+  function drawnRect(entry, it, W, H) {
+    const ov = entry.boxOverrides && entry.boxOverrides[it.key];
+    const r = ov
+      ? { x0: ov.x * W, y0: ov.y * H, x1: (ov.x + ov.w) * W, y1: (ov.y + ov.h) * H }
+      : (it.box ? { x0: it.box.x0, y0: it.box.y0, x1: it.box.x1, y1: it.box.y1 } : null);
+    return r ? { ...r, bg: it.bg } : null;
+  }
+
+  // Erase the letters, then lay the page out again. If the erase fails, try again a few times.
+  function relayoutAfterErase(entry) {
+    getErasedCanvas(entry)
+      .then(() => {
+        // force a full layout: layoutOverlay skips pages whose size did not change, and would keep the old erase
+        if (overlayEntries.get(entry.srcUrl) === entry) { entry.sizeKey = ''; layoutOverlay(entry); }
+      })
+      .catch((err) => {
+        console.warn('[Erase] lỗi, sẽ thử lại:', err && err.message ? err.message : err);
+        entry.eraseTries = (entry.eraseTries || 0) + 1;
+        if (entry.eraseTries <= 5 && overlayEntries.get(entry.srcUrl) === entry) {
+          setTimeout(() => relayoutAfterErase(entry), 1500);
+        }
+      });
+  }
+
+  // Forget the erased image so it is made again from the boxes as they are now
+  function invalidateErase(entry) {
+    entry.erasedCanvas = null; // erasedShown keeps the last image on the page until the new one is ready
+    entry.erasing = null;
+    entry.eraseGen = (entry.eraseGen || 0) + 1;
+  }
+
+  // The source image with the letters inside the drawn boxes erased (cached on the entry).
+  // entry.eraseGen changes when a box changes, so an erase that is still running for old boxes is not used.
+  async function getErasedCanvas(entry) {
+    if (entry.erasedCanvas) return entry.erasedCanvas;
+    const gen = entry.eraseGen || 0;
+    if (entry.erasing && entry.erasingGen === gen) return entry.erasing;
+    entry.erasingGen = gen;
+    entry.erasing = (async () => {
+      const W = entry.width, H = entry.height;
+      const c = document.createElement('canvas');
+      c.width = W;
+      c.height = H;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!entry.img.complete || !entry.img.naturalWidth) { // the page image may still be loading
+        await new Promise((resolve) => {
+          entry.img.addEventListener('load', resolve, { once: true });
+          setTimeout(resolve, 3000);
+        });
+      }
+      ctx.drawImage(await loadSourceImage(entry), 0, 0, W, H);
+      const regions = layoutItems(entry)
+        .filter((it) => it.translated && !(entry.deletedBoxes && entry.deletedBoxes[it.key]))
+        .map((it) => drawnRect(entry, it, W, H))
+        .filter(Boolean);
+      eraseTextInCanvas(ctx, regions, W, H);
+      if ((entry.eraseGen || 0) === gen) { entry.erasedCanvas = c; entry.erasedShown = c; entry.eraseTries = 0; }
+      return c;
+    })().finally(() => {
+      if (entry.erasingGen === gen) entry.erasing = null;
+    });
+    return entry.erasing;
   }
 
   function layoutOverlay(entry) {
@@ -1096,6 +1277,14 @@
     entry.sizeKey = sizeKey;
 
     layer.textContent = '';
+    if (eraseText) { // the source with the letters erased, under the translation
+      const shown = entry.erasedCanvas || entry.erasedShown; // the newest erase, or the last one while a new one is made
+      if (shown) {
+        Object.assign(shown.style, { position: 'absolute', left: '0', top: '0', width: '100%', height: '100%', pointerEvents: 'none' });
+        layer.appendChild(shown);
+      }
+      if (!entry.erasedCanvas) relayoutAfterErase(entry);
+    }
     const pad = 2;
     for (const it of layoutItems(entry)) {
       const idx = it.key;
@@ -1631,7 +1820,7 @@
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext('2d');
-    ctx.drawImage(await loadSourceImage(entry), 0, 0, W, H);
+    ctx.drawImage(eraseText ? await getErasedCanvas(entry) : await loadSourceImage(entry), 0, 0, W, H);
     // Text boxes are laid out in the layer's display px; scale to the original image's pixels
     const layerW = parseFloat(entry.layer.style.width) || entry.img.getBoundingClientRect().width;
     const k = W / layerW;
