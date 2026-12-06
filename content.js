@@ -1068,6 +1068,12 @@
     return layoutItems(entry).some((it) => it.translated && !(entry.deletedBoxes && entry.deletedBoxes[it.key]) && isNoBox(entry, it));
   }
 
+  // true: the letters AND their outline are painted over with the colour of the pixels just outside the frame's right edge, row by
+  // row (smoothed over a few rows). The letters are found by colour; the outline is whatever differs from the background of its row
+  // and touches the letters. The rest of the frame is left as it is.
+  // false: the previous erase, which fills the letters from the pixels around them.
+  const ERASE_ROW_FILL = false;
+
   // Erase the letters inside each text box: pixels far from the box background are letters;
   // they are filled by relaxing toward the surrounding pixels, so shading and borders outside the letters stay.
   function eraseTextInCanvas(ctx, regions, W, H) {
@@ -1084,6 +1090,90 @@
       const id = ctx.getImageData(rx0, ry0, rw, rh);
       const d = id.data;
       const n = rw * rh;
+      if (ERASE_ROW_FILL) {
+        const ix0 = x0 - rx0, ix1 = x1 - rx0, iy0 = y0 - ry0, iy1 = y1 - ry0;
+        const useRight = rw - ix1 >= 1; // the ring on the right of the frame; the left ring only if there is none on the right
+        if (useRight || ix0 >= 1) {
+          const cols = useRight ? [ix1, rw - 1] : [0, ix0 - 1];
+          const rows = iy1 - iy0;
+          const raw = new Float32Array(rows * 3);
+          for (let y = 0; y < rows; y++) {
+            for (let ch = 0; ch < 3; ch++) {
+              let s = 0, cnt = 0;
+              for (let x = cols[0]; x <= cols[1]; x++) { s += d[((iy0 + y) * rw + x) * 4 + ch]; cnt++; }
+              raw[y * 3 + ch] = s / cnt;
+            }
+          }
+          const R = 3; // median over +-3 rows so a stray dot or line in the ring does not leave a streak
+          const rowCol = new Float32Array(rows * 3);
+          for (let y = 0; y < rows; y++) {
+            for (let ch = 0; ch < 3; ch++) {
+              const v = [];
+              for (let k = Math.max(0, y - R); k <= Math.min(rows - 1, y + R); k++) v.push(raw[k * 3 + ch]);
+              v.sort((a, b) => a - b);
+              rowCol[y * 3 + ch] = Math.round(v[v.length >> 1]);
+            }
+          }
+          // Not background = differs from the colour of its row. Seeds = pixels of the letter colour (Gemini's); the mask grows from
+          // them through non-background pixels (the outline), up to maxD px, so unrelated artwork in the frame is not touched.
+          const hasInkC = typeof reg.ink === 'string' && /^#[0-9a-f]{6}$/i.test(reg.ink);
+          const cr = hasInkC ? parseInt(reg.ink.slice(1, 3), 16) : 0, cg = hasInkC ? parseInt(reg.ink.slice(3, 5), 16) : 0, cb = hasInkC ? parseInt(reg.ink.slice(5, 7), 16) : 0;
+          const nonBg = new Uint8Array(n), seed = new Uint8Array(n);
+          let seeds = 0;
+          for (let y = 0; y < rows; y++) {
+            for (let x = ix0; x < ix1; x++) {
+              const i = (iy0 + y) * rw + x, o = i * 4;
+              const er = d[o] - rowCol[y * 3], eg = d[o + 1] - rowCol[y * 3 + 1], eb = d[o + 2] - rowCol[y * 3 + 2];
+              if (Math.sqrt(er * er + eg * eg + eb * eb) > 30) nonBg[i] = 1;
+              if (hasInkC) {
+                const lr = d[o] - cr, lg = d[o + 1] - cg, lb = d[o + 2] - cb;
+                if (Math.sqrt(lr * lr + lg * lg + lb * lb) <= 90) { seed[i] = 1; seeds++; }
+              }
+            }
+          }
+          let mask = new Uint8Array(n);
+          if (seeds < 20) { // letter colour unknown or not found: take everything that is not background
+            mask = nonBg;
+          } else {
+            const maxD = Math.max(12, Math.min(60, Math.round((reg.grow || 2) * 3)));
+            const dist = new Int16Array(n).fill(-1);
+            const queue = [];
+            for (let i = 0; i < n; i++) if (seed[i]) { mask[i] = 1; dist[i] = 0; queue.push(i); }
+            for (let h = 0; h < queue.length; h++) {
+              const i = queue[h];
+              if (dist[i] >= maxD) continue;
+              const x = i % rw, y = (i - x) / rw;
+              for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                const xx = x + dx, yy = y + dy;
+                if (xx < ix0 || xx >= ix1 || yy < iy0 || yy >= iy1) continue;
+                const q = yy * rw + xx;
+                if (dist[q] >= 0 || !nonBg[q]) continue;
+                dist[q] = dist[i] + 1; mask[q] = 1; queue.push(q);
+              }
+            }
+          }
+          // 2 px more for the anti-aliased edges, then paint those pixels with their row's colour
+          const grown = new Uint8Array(n);
+          for (let y = iy0; y < iy1; y++) {
+            for (let x = ix0; x < ix1; x++) {
+              if (!mask[y * rw + x]) continue;
+              for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+                const xx = x + dx, yy = y + dy;
+                if (xx >= ix0 && xx < ix1 && yy >= iy0 && yy < iy1) grown[yy * rw + xx] = 1;
+              }
+            }
+          }
+          for (let y = iy0; y < iy1; y++) {
+            for (let x = ix0; x < ix1; x++) {
+              if (!grown[y * rw + x]) continue;
+              const o = (y * rw + x) * 4, r = (y - iy0) * 3;
+              d[o] = rowCol[r]; d[o + 1] = rowCol[r + 1]; d[o + 2] = rowCol[r + 2];
+            }
+          }
+          ctx.putImageData(id, rx0, ry0);
+          continue;
+        }
+      }
       const ink = new Uint8Array(n);
       const hasInk = typeof reg.ink === 'string' && /^#[0-9a-f]{6}$/i.test(reg.ink);
       const ir = hasInk ? parseInt(reg.ink.slice(1, 3), 16) : 0;
@@ -1102,16 +1192,59 @@
           }
         }
       }
-      // grow the letters by 1 px to cover their anti-aliased edges
-      const mask = new Uint8Array(n);
-      for (let y = 0; y < rh; y++) {
-        for (let x = 0; x < rw; x++) {
-          if (!ink[y * rw + x]) continue;
-          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-            const xx = x + dx, yy = y + dy;
-            if (xx >= 0 && yy >= 0 && xx < rw && yy < rh) mask[yy * rw + xx] = 1;
+      // Cover the outline. Starting from the letters, search outwards (up to `range` px) through the pixels that are white or the
+      // letter colour (the outline and the letters). The first pixel that is neither is background: the search stops there and
+      // that colour is what the erased pixels are filled from. If nothing else is found within the range, the fill stays white.
+      // (If the letters are white the outline is taken as black instead.) Only pixels inside the region are erased; the ring outside
+      // it keeps its pixels as boundary values.
+      const grow = Math.max(1, Math.min(30, Math.round(reg.grow || 2)));
+      const range = Math.max(12, Math.min(80, grow * 4));
+      const ix0 = x0 - rx0, ix1 = x1 - rx0, iy0 = y0 - ry0, iy1 = y1 - ry0;
+      const dilateIn = (src, r) => { // square growth by r px, limited to the region
+        const tmp = new Uint8Array(n), out = new Uint8Array(n);
+        for (let y = iy0; y < iy1; y++) {
+          for (let x = ix0; x < ix1; x++) {
+            const a = Math.max(ix0, x - r), b2 = Math.min(ix1 - 1, x + r);
+            for (let k = a; k <= b2; k++) if (src[y * rw + k]) { tmp[y * rw + x] = 1; break; }
           }
         }
+        for (let x = ix0; x < ix1; x++) {
+          for (let y = iy0; y < iy1; y++) {
+            const a = Math.max(iy0, y - r), b2 = Math.min(iy1 - 1, y + r);
+            for (let k = a; k <= b2; k++) if (tmp[k * rw + x]) { out[y * rw + x] = 1; break; }
+          }
+        }
+        return out;
+      };
+      const outlineV = hasInk && 0.299 * ir + 0.587 * ig + 0.114 * ib > 180 ? 0 : 255; // white outline, black for white letters
+      const outlineLike = (q) => {
+        const o = q * 4;
+        const wr = d[o] - outlineV, wg = d[o + 1] - outlineV, wb = d[o + 2] - outlineV;
+        if (Math.sqrt(wr * wr + wg * wg + wb * wb) <= 40) return true; // white (or black) outline
+        if (!hasInk) return false;
+        const er = d[o] - ir, eg = d[o + 1] - ig, eb = d[o + 2] - ib;
+        return Math.sqrt(er * er + eg * eg + eb * eb) <= 90; // letter colour
+      };
+      let mask = dilateIn(ink, 2); // 2 px: the anti-aliased band between the letters and their outline
+      {
+        const dist = new Int16Array(n).fill(-1);
+        const queue = [];
+        for (let i = 0; i < n; i++) if (mask[i]) { dist[i] = 0; queue.push(i); }
+        for (let h = 0; h < queue.length; h++) {
+          const i = queue[h];
+          if (dist[i] >= range) continue;
+          const x = i % rw, y = (i - x) / rw;
+          for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const xx = x + dx, yy = y + dy;
+            if (xx < ix0 || xx >= ix1 || yy < iy0 || yy >= iy1) continue;
+            const q = yy * rw + xx;
+            if (dist[q] >= 0 || !outlineLike(q)) continue;
+            dist[q] = dist[i] + 1; mask[q] = 1; queue.push(q);
+          }
+        }
+        // 3 px more: the soft edge between the outline and the background is a blend of both colours; if any of it stayed, it would
+        // become the boundary and tint the whole fill
+        mask = dilateIn(mask, 3);
       }
       const todo = [];
       for (let i = 0; i < n; i++) if (mask[i]) todo.push(i);
@@ -1119,6 +1252,42 @@
       const bgc = [bg.r, bg.g, bg.b];
       const val = new Float32Array(n * 3);
       for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) val[i * 3 + c] = mask[i] ? bgc[c] : d[i * 4 + c];
+      // Start from the colours AROUND the letters: straight lines between the nearest clean pixels in each row and in each column,
+      // averaged. The fill then follows the surrounding background (and its gradient) instead of starting from one flat colour.
+      {
+        const hv = new Float32Array(n * 3), vv = new Float32Array(n * 3);
+        const hHas = new Uint8Array(n), vHas = new Uint8Array(n);
+        const fillRuns = (len, lines, idx, out, has) => {
+          for (let l = 0; l < lines; l++) {
+            let k = 0;
+            while (k < len) {
+              if (!mask[idx(l, k)]) { k++; continue; }
+              const s = k;
+              while (k < len && mask[idx(l, k)]) k++;
+              const e = k; // run is [s, e)
+              const li = s - 1 >= 0 ? idx(l, s - 1) : -1, ri = e < len ? idx(l, e) : -1;
+              if (li < 0 && ri < 0) continue;
+              for (let m = s; m < e; m++) {
+                const t = (m - s + 1) / (e - s + 1), o = idx(l, m);
+                for (let ch = 0; ch < 3; ch++) {
+                  const a = li >= 0 ? val[li * 3 + ch] : null, b2 = ri >= 0 ? val[ri * 3 + ch] : null;
+                  out[o * 3 + ch] = a != null && b2 != null ? a * (1 - t) + b2 * t : (a != null ? a : b2);
+                }
+                has[o] = 1;
+              }
+            }
+          }
+        };
+        fillRuns(rw, rh, (l, k) => l * rw + k, hv, hHas);
+        fillRuns(rh, rw, (l, k) => k * rw + l, vv, vHas);
+        for (const i of todo) {
+          for (let ch = 0; ch < 3; ch++) {
+            if (hHas[i] && vHas[i]) val[i * 3 + ch] = (hv[i * 3 + ch] + vv[i * 3 + ch]) / 2;
+            else if (hHas[i]) val[i * 3 + ch] = hv[i * 3 + ch];
+            else if (vHas[i]) val[i * 3 + ch] = vv[i * 3 + ch];
+          }
+        }
+      }
       for (let iter = 0; iter < 200; iter++) {
         let maxChange = 0;
         for (const i of todo) {
@@ -1147,15 +1316,17 @@
   // (so moving or resizing the frame erases the new area). Gemini's text_box is not used.
   // Only before the frame exists on the page (not laid out yet) the original text box is used instead.
   function eraseRegions(entry, it, W, H) {
+    // thickness of the outline around the letters, about a tenth of the line spacing (2 to 24 px)
+    const grow = Math.min(24, Math.max(2, Math.round((it.linePx || 0) * 0.1)));
     const el = entry.layer.querySelector(`[data-idx="${it.key}"]`);
     const LW = parseFloat(entry.layer.style.width);
     if (el && LW > 0) {
       const k = W / LW; // layer px -> image px
       const x0 = parseFloat(el.style.left) * k, y0 = parseFloat(el.style.top) * k;
-      return [{ x0, y0, x1: x0 + parseFloat(el.style.width) * k, y1: y0 + parseFloat(el.style.height) * k, bg: it.bg, ink: it.textHex }];
+      return [{ x0, y0, x1: x0 + parseFloat(el.style.width) * k, y1: y0 + parseFloat(el.style.height) * k, bg: it.bg, ink: it.textHex, grow }];
     }
     const t = it.inkBox || it.raw;
-    return t ? [{ x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, bg: it.bg, ink: it.textHex }] : [];
+    return t ? [{ x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, bg: it.bg, ink: it.textHex, grow }] : [];
   }
 
   // Erase again for the boxes as they are now, and swap the new image in without rebuilding the boxes (used while dragging)
