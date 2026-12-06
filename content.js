@@ -1143,24 +1143,19 @@
     }
   }
 
-  // Region to erase for a "no box" item: the original text (Gemini's text_box, in px of the image), with its colours
-  function drawnRect(entry, it, W, H) {
+  // Region to erase for a "no box" item: the frame the translated text is drawn in, exactly as it is now on the page
+  // (so moving or resizing the frame erases the new area). Gemini's text_box is not used.
+  // Only before the frame exists on the page (not laid out yet) the original text box is used instead.
+  function eraseRegions(entry, it, W, H) {
     const el = entry.layer.querySelector(`[data-idx="${it.key}"]`);
     const LW = parseFloat(entry.layer.style.width);
     if (el && LW > 0) {
       const k = W / LW; // layer px -> image px
       const x0 = parseFloat(el.style.left) * k, y0 = parseFloat(el.style.top) * k;
-      const drawn = { x0, y0, x1: x0 + parseFloat(el.style.width) * k, y1: y0 + parseFloat(el.style.height) * k };
-      // the original text can extend beyond the box that hugs the translation: erase the union of both
-      const r = it.raw ? { x0: it.raw.x0, y0: it.raw.y0, x1: it.raw.x1, y1: it.raw.y1 } : drawn;
-      return {
-        x0: Math.min(drawn.x0, r.x0), y0: Math.min(drawn.y0, r.y0),
-        x1: Math.max(drawn.x1, r.x1), y1: Math.max(drawn.y1, r.y1),
-        bg: it.bg, ink: it.textHex,
-      };
+      return [{ x0, y0, x1: x0 + parseFloat(el.style.width) * k, y1: y0 + parseFloat(el.style.height) * k, bg: it.bg, ink: it.textHex }];
     }
-    if (!it.raw) return null;
-    return { x0: it.raw.x0, y0: it.raw.y0, x1: it.raw.x1, y1: it.raw.y1, bg: it.bg, ink: it.textHex };
+    const t = it.inkBox || it.raw;
+    return t ? [{ x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, bg: it.bg, ink: it.textHex }] : [];
   }
 
   // Erase again for the boxes as they are now, and swap the new image in without rebuilding the boxes (used while dragging)
@@ -1228,8 +1223,7 @@
       ctx.drawImage(await loadSourceImage(entry), 0, 0, W, H);
       const regions = layoutItems(entry)
         .filter((it) => it.translated && !(entry.deletedBoxes && entry.deletedBoxes[it.key]) && isNoBox(entry, it))
-        .map((it) => drawnRect(entry, it, W, H))
-        .filter(Boolean);
+        .flatMap((it) => eraseRegions(entry, it, W, H));
       eraseTextInCanvas(ctx, regions, W, H);
       if ((entry.eraseGen || 0) === gen) { entry.erasedCanvas = c; entry.erasedShown = c; entry.eraseTries = 0; }
       return c;
