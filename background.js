@@ -402,12 +402,12 @@ For each block return:
   Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
 - "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
-- "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
+- "font": Estimated font size and family in "<size> <FontName>" format (default to "WildWords" for standard dialogue, e.g., "25 WildWords"). <size> is on the SAME 0-1000 scale as the boxes: the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a fraction of the image height, where 1000 = the full height of the image. Do NOT give pixels. Example: letters 50px tall in a 2000px-tall image -> "25 WildWords".
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
 You MUST ALWAYS return the JSON, even when the image is blank or has no text at all: in that case return {"blocks":[]}. Never answer with an empty reply or plain text.
-Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}`;
+Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"25 WildWords","angle":0,"rotation":0}]}`;
 
   const body = JSON.stringify({
     contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: base64 } }] }],
@@ -481,14 +481,12 @@ function linePitch(b, raw) {
 
 // Convert Gemini's font_size (0-1000 scale of image height) to px. Return null if the value is unreasonable.
 function fontPxFrom(b, H) {
-  const fm = /([\d.]+)\s*px/i.exec(String(b.font || ''));
-  if (fm) { // "32px WildWords": already px of the image
-    const px = Number(fm[1]);
-    return Number.isFinite(px) && px >= 5 && px <= H ? px : null;
-  }
-  const f = Number(b.font_size);
-  if (!Number.isFinite(f) || f < 5 || f > 400) return null;
-  return (f / 1000) * H;
+  // "25 WildWords": the size is on the 0-1000 scale of the image (piece) height -> exact px = size / 1000 * H
+  const fm = /^\s*([\d.]+)/.exec(String(b.font || ''));
+  const f = fm ? Number(fm[1]) : Number(b.font_size);
+  if (!Number.isFinite(f) || f <= 0 || f > 400) return null;
+  const px = (f / 1000) * H;
+  return px >= 5 && px <= H ? px : null;
 }
 
 // Tight box around the real text strokes: enclose the pixels inside the Gemini box that differ clearly from the background color.
@@ -606,13 +604,13 @@ function avoidOverlap(items) {
       if (gapY >= gapX) {
         const [up, down, rUp, rDown] = ra.y1 <= rb.y0 ? [a, b, ra, rb] : [b, a, rb, ra];
         const mid = (rUp.y1 + rDown.y0) / 2;
-        up.box.y1 = Math.min(up.box.y1, Math.max(rUp.y1, mid));
-        down.box.y0 = Math.max(down.box.y0, Math.min(rDown.y0, mid));
+        if (!up.tight) up.box.y1 = Math.min(up.box.y1, Math.max(rUp.y1, mid)); // tight boxes (letter scan) are never cut
+        if (!down.tight) down.box.y0 = Math.max(down.box.y0, Math.min(rDown.y0, mid));
       } else {
         const [left, right, rLeft, rRight] = ra.x1 <= rb.x0 ? [a, b, ra, rb] : [b, a, rb, ra];
         const mid = (rLeft.x1 + rRight.x0) / 2;
-        left.box.x1 = Math.min(left.box.x1, Math.max(rLeft.x1, mid));
-        right.box.x0 = Math.max(right.box.x0, Math.min(rRight.x0, mid));
+        if (!left.tight) left.box.x1 = Math.min(left.box.x1, Math.max(rLeft.x1, mid));
+        if (!right.tight) right.box.x0 = Math.max(right.box.x0, Math.min(rRight.x0, mid));
       }
     }
   }
@@ -626,6 +624,8 @@ const SHRINK_SCALE = 0.9;
 const OVERLAP_TOL = 0.15;
 // Overlap above this level (bubble-bubble or sub-sub) merges the two blocks into one
 const MERGE_TOL = 0.7;
+// false: overlapping blocks are NOT merged into one (each block keeps its own box)
+const MERGE_OVERLAPPING = false;
 function mergeItems(a, c) {
   const u = (p, q) => ({ x0: Math.min(p.x0, q.x0), y0: Math.min(p.y0, q.y0), x1: Math.max(p.x1, q.x1), y1: Math.max(p.y1, q.y1) });
   a.original = joinNoDup(a.original, c.original);
@@ -672,7 +672,8 @@ function nudgeOverlaps(items, W, H) {
   }
   const setScale = (it, f) => {
     if (it._b0 && it.bubbleRect) it.bubbleRect = scaleRect(it._b0, f);
-    if (it._x0 && it.box) it.box = scaleRect(it._x0, f);
+    // the text box found by the letter scan (tight) must not shrink: it already hugs the letters, shrinking it leaves the outer letters uncovered
+    if (it._x0 && it.box && !it.tight) it.box = scaleRect(it._x0, f);
     it._s = f;
   };
   for (let pass = 0; pass < 6; pass++) {
@@ -681,7 +682,7 @@ function nudgeOverlaps(items, W, H) {
       for (let j = i + 1; j < items.length; j++) {
         const a = items[i], c = items[j];
         if (!a.box || !c.box) continue;
-        if (Math.max(overlapRatio(bub(a), bub(c)), overlapRatio(a.box, c.box)) > MERGE_TOL) {
+        if (MERGE_OVERLAPPING && Math.max(overlapRatio(bub(a), bub(c)), overlapRatio(a.box, c.box)) > MERGE_TOL) {
           mergeItems(a, c);
           items.splice(j, 1);
           j--;
@@ -755,6 +756,95 @@ function hexRgb(h) {
   return { r, g, b, dark: 0.299 * r + 0.587 * g + 0.114 * b < 128 };
 }
 
+// ---- Letter-bounds scan (ported from scan_white.js) ----
+// Fixed parameters: --stop 30 --white 1 --text-tol 80 --white-mode channel --gap 15
+// 1) From the centre of Gemini's text box scan UP -> minY and DOWN -> maxY (rows: letter colour = reset, white = whiteRun++, other = badRun++;
+//    stop after SCAN_STOP rows in a row that are white or "other").
+// 2) The vertical line through the centre (x = cx, minY..maxY) is moved LEFT / RIGHT one column at a time; a column counts while it still has a letter-colour pixel
+//    on [minY, maxY]. Stop after SCAN_GAP columns in a row without letters -> minX / maxX.
+const SCAN_STOP = 30;      // --stop (fallback when Gemini gave no usable font size; otherwise stop = half the font size in px)
+const SCAN_GAP = 15;       // --gap (fallback when Gemini gave no usable font size; otherwise gap = half the font size in px)
+const SCAN_WHITE_TOL = 1;  // --white
+const SCAN_TEXT_TOL = 80;  // --text-tol
+const SCAN_WHITE = [255, 255, 255];
+const SCAN_SPAN = 0.2;     // width of the centre strip used when scanning up/down (20% of the box width)
+
+// 'channel' mode: every channel differs by <= tol. data is RGBA (4 bytes per pixel).
+function scanIsNear(data, o, c, tol) {
+  return Math.abs(data[o] - c[0]) <= tol && Math.abs(data[o + 1] - c[1]) <= tol && Math.abs(data[o + 2] - c[2]) <= tol;
+}
+
+function scanVertical(data, W, H, box, dir, textColor, stop = SCAN_STOP) {
+  const isW = (o) => scanIsNear(data, o, SCAN_WHITE, SCAN_WHITE_TOL);
+  const isT = (o) => scanIsNear(data, o, textColor, SCAN_TEXT_TOL);
+  const x0 = Math.max(0, Math.floor(box.x0)), x1 = Math.min(W - 1, Math.ceil(box.x1));
+  const y0 = Math.max(0, Math.floor(box.y0)), y1 = Math.min(H - 1, Math.ceil(box.y1));
+  const cx = Math.round((x0 + x1) / 2), cy = Math.round((y0 + y1) / 2);
+  const hx = Math.max(2, Math.round((x1 - x0) * SCAN_SPAN / 2));
+  const xa = Math.max(x0, cx - hx), xb = Math.min(x1, cx + hx);
+  const classify = (y) => {
+    let w = false;
+    for (let x = xa; x <= xb; x++) {
+      const o = (y * W + x) * 4;
+      if (isT(o)) return 2;
+      if (!w && isW(o)) w = true;
+    }
+    return w ? 1 : 0;
+  };
+  const to = dir === 'up' ? 0 : H - 1, step = dir === 'up' ? -1 : 1; // not limited by Gemini's box: only the image edge
+  // White rows: only remember the FIRST white row of each run of white rows (whiteStart);
+  // once the white run reaches `stop` rows, whiteStart becomes `last`.
+  let last = null, whiteRun = 0, badRun = 0, whiteStart = null, done = false;
+  for (let y = cy; step < 0 ? y >= to : y <= to; y += step) {
+    const c = classify(y);
+    if (c === 2) { last = y; whiteRun = 0; badRun = 0; whiteStart = null; }
+    else if (c === 1) {
+      if (whiteRun === 0) whiteStart = y;
+      badRun = 0;
+      if (++whiteRun >= stop) { last = whiteStart; done = true; break; }
+    } else { whiteRun = 0; whiteStart = null; if (++badRun >= stop) break; }
+  }
+  if (!done && whiteStart !== null) last = whiteStart; // image ended while inside a white run
+  return last;
+}
+
+function scanHorizontal(data, W, H, box, minY, maxY, dir, textColor, gap = SCAN_GAP) {
+  const x0 = Math.max(0, Math.floor(box.x0)), x1 = Math.min(W - 1, Math.ceil(box.x1));
+  const cx = Math.round((x0 + x1) / 2);
+  const ya = Math.max(0, Math.floor(minY)), yb = Math.min(H - 1, Math.ceil(maxY));
+  const colHasInk = (x) => {
+    for (let y = ya; y <= yb; y++) if (scanIsNear(data, (y * W + x) * 4, textColor, SCAN_TEXT_TOL)) return true;
+    return false;
+  };
+  const to = dir === 'left' ? 0 : W - 1, step = dir === 'left' ? -1 : 1; // not limited by Gemini's box: only the image edge
+  let last = null, run = 0;
+  for (let x = cx; step < 0 ? x >= to : x <= to; x += step) {
+    if (colHasInk(x)) { last = x; run = 0; }
+    else if (++run >= gap) break;
+  }
+  return last;
+}
+
+// Returns {minX, maxX, minY, maxY} (inclusive pixels, any of them null when not found) or null when Gemini gave no valid letter colour.
+function checkBoxEdges(data, W, H, raw, hex, fontPx) {
+  const half = Number.isFinite(fontPx) && fontPx > 0 ? Math.max(5, Math.round(fontPx / 2)) : null; // half the font size
+  const stop = half !== null ? half : SCAN_STOP; // stop = half the font size
+  const gap = half !== null ? half : SCAN_GAP;   // gap = half the font size
+  if (!/^#[0-9a-f]{6}$/i.test(hex || '')) return null;
+  const textColor = [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+  const minY = scanVertical(data, W, H, raw, 'up', textColor, stop);
+  const maxY = scanVertical(data, W, H, raw, 'down', textColor, stop);
+  if (minY === null || maxY === null) return { minX: null, maxX: null, minY, maxY, stop, gap };
+  const minX = scanHorizontal(data, W, H, raw, minY, maxY, 'left', textColor, gap);
+  const maxX = scanHorizontal(data, W, H, raw, minY, maxY, 'right', textColor, gap);
+  return { minX, maxX, minY, maxY, stop, gap };
+}
+
+// Exact text_box on the original image, in pixels: [x0, y0, x1, y1] (dy = offset of the piece in the original image)
+function pxArr(r, dy = 0) {
+  return [Math.round(r.x0), Math.round(r.y0 + dy), Math.round(r.x1), Math.round(r.y1 + dy)];
+}
+
 function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   const y0lim = clipY ? clipY.y0 : 0;
   const y1lim = clipY ? clipY.y1 : H;
@@ -808,9 +898,24 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   const ellipse = fromBubble && shapeOf(b) === 'ellipse';
   const finalBg = gemBg || { r: 255, g: 255, b: 255, dark: false };
   const geminiText = /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : '#000000';
+  const fontPx0 = fontPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H); // exact font px from Gemini's 0-1000 size
+  const edgeCheck = checkBoxEdges(data, W, H, raw, b.fillColor, fontPx0);
+  if (edgeCheck) {
+    // snap the box onto the letters found by the scan (inclusive pixels -> +1 for the far edges)
+    const r = { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 };
+    if (edgeCheck.minY !== null) r.y0 = edgeCheck.minY;
+    if (edgeCheck.maxY !== null) r.y1 = edgeCheck.maxY + 1;
+    if (edgeCheck.minX !== null) r.x0 = edgeCheck.minX;
+    if (edgeCheck.maxX !== null) r.x1 = edgeCheck.maxX + 1;
+    r.x0 = Math.max(0, r.x0); r.y0 = Math.max(0, r.y0); r.x1 = Math.min(W, r.x1); r.y1 = Math.min(H, r.y1);
+    if (r.x1 - r.x0 >= 4 && r.y1 - r.y0 >= 4) raw = r;
+    console.log('[CHECK] khung Gemini', b.original, { fontPx: fontPx0, stop: edgeCheck.stop, gap: edgeCheck.gap }, edgeCheck, '-> khung đã chỉnh', raw);
+  }
   return {
-    box, conf: 100, original: b.original || '', translated: b.translated, raw,
-    fromBubble, shape: ellipse ? 'ellipse' : 'rect',
+    // the drawn box is the text box from Gemini (no bubble box), with no gap around the text
+    box: { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 }, conf: 100, original: b.original || '', translated: b.translated, raw,
+    tight: true,
+    fromBubble, shape: 'rect', // only square boxes
     bg: finalBg, // Gemini's background colour
     textHex: readableTextHex(geminiText, finalBg, b.original), // Gemini's letter colour, switched to black/white if it blends into the background
     // rotation: turn of the text block (degrees); angle: skew/tilt (degrees). Both default to 0.
@@ -818,7 +923,7 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
     angle: Number.isFinite(Number(b.angle)) ? Number(b.angle) : 0,
     linePx: linePitch(b, ink || box),
     // Gemini's font_size is relative to the height of the image piece being sent (for a tall image, the piece, not the whole image)
-    fontPx: fontPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H),
+    fontPx: fontPx0,
     inkBox: ink ? { x0: ink.x0, y0: ink.y0, x1: ink.x1, y1: ink.y1 } : null,
     bubbleRect: bubble ? { x0: bubble.x0, y0: bubble.y0, x1: bubble.x1, y1: bubble.y1 } : null,
   };
@@ -937,8 +1042,13 @@ function itemsFromBlocks(blocks, bitmap, strict) {
       const cx = (raw.x0 + raw.x1) / 2, cy = (raw.y0 + raw.y1) / 2;
       raw = { x0: cx - 2, x1: cx + 2, y0: cy - 2, y1: cy + 2 };
     }
+    const gemPx = { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 };
     const it = buildItem(b, raw, bubbleR, data, W, H, null, strict);
-    if (it) items.push(it);
+    if (it) {
+      items.push(it);
+      b.text_box_px = pxArr(gemPx);       // Gemini's text_box in image pixels
+      b.text_box_px_scan = pxArr(it.raw); // after the letter scan (what is actually used)
+    }
   }
   const merged = mergeAdjacentItems(items);
   avoidOverlap(merged);
@@ -1041,11 +1151,11 @@ For each block return:
   Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
 - "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
-- "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
+- "font": Estimated font size and family in "<size> <FontName>" format (default to "WildWords" for standard dialogue, e.g., "25 WildWords"). <size> is on the SAME 0-1000 scale as the boxes: the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a fraction of the image height, where 1000 = the full height of the image. Do NOT give pixels. Example: letters 50px tall in a 2000px-tall image -> "25 WildWords".
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all. Never mix blocks between images.
-Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
+Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"25 WildWords","angle":0,"rotation":0}]}]}
 Use the same index number as the "Image N" label. Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific image shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks. This keeps every block attached to the right image.
 For EVERY image you MUST also return these two fields before its blocks, never leave them out: "color": the dominant colour of that image in 1-3 words (e.g. "plain white", "black", "pink room artwork", "mixed colour artwork"); "blank": true ONLY if the image has no readable text and no artwork at all (a plain white, black or single-colour gutter or empty space), otherwise false. An image with "blank": true MUST have an empty "blocks" array.
@@ -1273,6 +1383,8 @@ Many consecutive images may contain no text at all (just artwork or empty space)
       rotation: b.rotation,
       box_2d: b.box_2d,
       text_box: b.text_box,
+      text_box_px: b.text_box_px,
+      text_box_px_scan: b.text_box_px_scan,
       bubble_box: b.bubble_box,
       shape: b.shape,
       _piece: b._piece,
@@ -1607,6 +1719,7 @@ async function itemsFromTileLocal(blocks, tile, W) {
       const cx = (raw.x0 + raw.x1) / 2, cy = (raw.y0 + raw.y1) / 2;
       raw = { x0: cx - 2, x1: cx + 2, y0: cy - 2, y1: cy + 2 };
     }
+    const gemPx = { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 };
     const it = buildItem(b, raw, bubbleR, data, W, H, { y0: 0, y1: H }, false);
     if (!it) {
       console.warn('[OCR] bỏ khối: buildItem không tạo khung', { original: b.original, raw, bubble: bubbleNb });
@@ -1615,6 +1728,8 @@ async function itemsFromTileLocal(blocks, tile, W) {
     // Gemini returned several bubble_box for one block = the block merged several bubbles: still draw it, but do not measure the offset
     it.merged = rectsOf(b.bubble_box).length > 1;
     items.push(it);
+    b.text_box_px = pxArr(gemPx, tile.y0);       // Gemini's text_box in pixels of the ORIGINAL image
+    b.text_box_px_scan = pxArr(it.raw, tile.y0); // after the letter scan (what is actually used)
   }
   console.log(`[TILE] đoạn ${tile.y0}..${tile.y0 + H}: ${blocks.length} khối -> vẽ ${items.length}`);
   // Convert from piece coordinates to original-image coordinates
@@ -1685,11 +1800,11 @@ For each block return:
   Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
 - "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
-- "font": Estimated font size and family in "<size>px <FontName>" format (default to "WildWords" for standard dialogue, e.g., "32px WildWords"). The size is in px of the image.
+- "font": Estimated font size and family in "<size> <FontName>" format (default to "WildWords" for standard dialogue, e.g., "25 WildWords"). <size> is on the SAME 0-1000 scale as the boxes: the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a fraction of the image height, where 1000 = the full height of the image. Do NOT give pixels. Example: letters 50px tall in a 2000px-tall image -> "25 WildWords".
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
 Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
-Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"30px WildWords","angle":0,"rotation":0}]}]}
+Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"25 WildWords","angle":0,"rotation":0}]}]}
 Use the same number as the "Image N" label, as a number (for example 7). Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific piece shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks.
 For EVERY piece you MUST also return these two fields before its blocks, never leave them out: "color": the dominant colour of that piece in 1-3 words (e.g. "plain white", "black", "pink room artwork", "mixed colour artwork"); "blank": true ONLY if the piece has no readable text and no artwork at all (a plain white, black or single-colour gutter or empty space), otherwise false. A piece with "blank": true MUST have an empty "blocks" array.
@@ -1799,8 +1914,8 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
             console.warn(`[BLANK] đoạn ${pc.label} được báo là trống nhưng có ${blocks.length} khối, gửi riêng`);
             blocks = await callGemini(apiKey, pc.base64, pc.mime, targetLang, pc.rec.img.srcUrl);
           }
-          pc.rec.raw.push(...blocks.map((b) => ({ ...b, _piece: pc.label })));
           const its = await itemsFromTileLocal(blocks, pc.tile, pc.rec.W);
+          pc.rec.raw.push(...blocks.map((b) => ({ ...b, _piece: pc.label }))); // after building, so the copies carry text_box_px
           pc.rec.all = pc.rec.all.concat(its);
         }
       } catch (err) {

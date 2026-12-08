@@ -474,7 +474,7 @@
       Object.assign(box.style, { left: cur.x + 'px', top: cur.y + 'px', width: cur.w + 'px', height: cur.h + 'px' });
       refreshSelection();
       const st = entry.boxStyles && entry.boxStyles[idx];
-      if (st && st.shape === 'none') scheduleErasedRefresh(entry);
+      if (!(st && st.shape && st.shape !== 'none')) scheduleErasedRefresh(entry);
     };
     const onUp = () => {
       hd.removeEventListener('pointermove', onMove);
@@ -498,7 +498,6 @@
   const SHAPE_ICON = (inner) => `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">${inner}</svg>`;
   const SHAPE_OPTIONS = [
     ['rect', SHAPE_ICON('<rect x="2" y="4" width="12" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/>')],
-    ['ellipse', SHAPE_ICON('<ellipse cx="8" cy="8" rx="6" ry="4" fill="none" stroke="currentColor" stroke-width="1.6"/>')],
     ['none', SHAPE_ICON('<text x="8" y="12" text-anchor="middle" font-family="system-ui,sans-serif" font-size="12" font-weight="700" fill="none" stroke="currentColor" stroke-width="0.9">A</text>')],
   ];
 
@@ -528,7 +527,7 @@
     box.style.textShadow = outlineShadow(outline);
     box.style.fontWeight = (st && st.weight) || '400';
     box.style.fontStyle = st && st.italic ? 'italic' : 'normal';
-    box.style.background = (st && st.bg) || (st && st.shape === 'none' ? 'transparent' : box.dataset.defBg) || 'transparent'; // user-picked fill, else the image's own colour; none for "no box"
+    box.style.background = (st && st.bg) || (!(st && st.shape && st.shape !== 'none') ? 'transparent' : box.dataset.defBg) || 'transparent'; // user-picked fill, else the image's own colour; none for "no box"
   }
 
   // Double-click a translated box: edit its text and style. A toolbar above the box changes font, colour, weight and italic.
@@ -655,7 +654,7 @@
     const shapeSel = mkDropdown(SHAPE_OPTIONS, st.shape || box.dataset.defShape || 'rect', (v) => {
       setStyle({ shape: v });
       invalidateErase(entry);
-      box.style.borderRadius = v === 'ellipse' ? '50%' : v === 'none' ? '0px' : '8px'; // live preview; the box is laid out again when editing ends
+      box.style.borderRadius = '0px'; // square corners only; the box is laid out again when editing ends
       box.focus();
     }, true);
     const boldBtn = document.createElement('button');
@@ -1062,7 +1061,7 @@
   // ---------- Khung "không khung": khung ôm chữ, không nền, xoá chữ gốc bên dưới ----------
   function isNoBox(entry, it) {
     const st = entry.boxStyles && entry.boxStyles[it.key];
-    return !!(st && st.shape === 'none');
+    return !(st && st.shape && st.shape !== 'none'); // default: no frame
   }
   function needsErase(entry) {
     return layoutItems(entry).some((it) => it.translated && !(entry.deletedBoxes && entry.deletedBoxes[it.key]) && isNoBox(entry, it));
@@ -1482,9 +1481,9 @@
       if (!it.translated && !it.added) continue; // added boxes start empty; the user types their text in
       if (entry.deletedBoxes && entry.deletedBoxes[idx]) continue; // removed by the user
       const stored = entry.boxStyles && entry.boxStyles[idx];
-      const ellipse = stored && stored.shape ? stored.shape === 'ellipse' : it.shape === 'ellipse';
+      const ellipse = false; // only square boxes: the ellipse shape is not used
       // Round bubble/oval: shrink by 1% so the original outline is still visible; the text box is taken from inside the ellipse
-      const noBox = !!(stored && stored.shape === 'none'); // no box: only the text, the box hugs it
+      const noBox = !(stored && stored.shape && stored.shape !== 'none'); // default: no frame, only the text, the box hugs it
       const inset = ellipse ? 0.01 : 0;
       const bw = (it.box.x1 - it.box.x0) * sx;
       const bh = (it.box.y1 - it.box.y0) * sy;
@@ -1499,12 +1498,12 @@
       // Text area: for an ellipse, use only the rectangle that fits inside it (~73%); for a rectangle, keep an even 7% margin
       // (minimum 6px) so the text does not touch or get clipped at the edges
       const k = ellipse ? 0.73 : 1; // const k = ellipse ? 0.73 : 1; // 0.78 previously made text touch the edge; 0.73 is a moderate level
-      const mx = ellipse ? (w - w * k) / 2 : noBox ? 2 : Math.max(6, Math.min(w, h) * 0.07);
-      const my = ellipse ? (h - h * k) / 2 : noBox ? 2 : Math.max(6, Math.min(w, h) * 0.07);
+      const mx = ellipse ? (w - w * k) / 2 : it.tight ? 0 : noBox ? 2 : Math.max(6, Math.min(w, h) * 0.07);
+      const my = ellipse ? (h - h * k) / 2 : it.tight ? 0 : noBox ? 2 : Math.max(6, Math.min(w, h) * 0.07);
       const tw = w - 2 * mx;
       const th = h - 2 * my;
       // Corner radius for rectangular boxes (based on the short side, max 28px)
-      const radius = ellipse ? '50%' : noBox ? '0px' : Math.min(28, Math.min(w, h) * 0.12) + 'px';
+      const radius = '0px'; // square corners
 
       const div = document.createElement('div');
       Object.assign(div.style, {
@@ -1539,7 +1538,7 @@
       div.dataset.defColor = it.textHex || '#000000';
       div.dataset.defBg = '#' + [it.bg.r, it.bg.g, it.bg.b]
         .map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
-      div.dataset.defShape = it.shape === 'ellipse' ? 'ellipse' : 'rect';
+      div.dataset.defShape = 'none';
       styleBox(div, entry.boxStyles && entry.boxStyles[idx]);
       // Rotation and tilt from Gemini, turned around the centre of the box
       const rot = Number(it.rotation) || 0, skew = Number(it.angle) || 0;
@@ -1565,7 +1564,8 @@
         div.style.fontSize = cur - 1 + 'px';
       }
       // Text smaller than the box (the size cap was reached): shrink the box around its centre to fit the text (never grows; not when the user resized it)
-      if (!ov) {
+      // NOT for a tight box (letter scan): the erased area follows this frame, so shrinking it left the outer original letters visible
+      if (!ov && !it.tight) {
         const t = textRect();
         const nw = Math.max(w * (1 - MAX_BOX_SHRINK), Math.min(w, t.width + 2 * mx + 2));
         const nh = Math.max(h * (1 - MAX_BOX_SHRINK), Math.min(h, t.height + 2 * my + 2));
