@@ -957,6 +957,8 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
 function fontPxFrom(b, H) {
   const f = Number(b.fontSize);
   if (!Number.isFinite(f) || f <= 0 || f > 400) return null;
+  // The image sent to Gemini is H * SEND_SCALE tall. When that is at most 1000, the returned font size is used as px directly
+  if (Math.round(H * SEND_SCALE) <= 1000) return f >= 5 ? f : null;
   const px = (f / 1000) * H;
   return px >= 5 && px <= H ? px : null;
 }

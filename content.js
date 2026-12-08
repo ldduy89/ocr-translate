@@ -1074,7 +1074,7 @@
   const ERASE_ROW_FILL = false;
   // true: the colour used to paint over the letters may be found OUTSIDE the frame too (the search for the background colour goes out to
   // `range` px past the frame edge). Only pixels inside the frame are ever painted. false: the colour is taken from inside the frame (+3 px ring) only.
-  const ERASE_COLOUR_OUTSIDE = true;
+  const ERASE_COLOUR_OUTSIDE = false; // the colour used to paint over the letters is taken from inside the frame only
 
   // Erase the letters inside each text box: pixels far from the box background are letters;
   // they are filled by relaxing toward the surrounding pixels, so shading and borders outside the letters stay.
@@ -1225,7 +1225,9 @@
         }
         return out;
       };
-      const outlineV = hasInk && 0.299 * ir + 0.587 * ig + 0.114 * ib > 180 ? 0 : 255; // white outline, black for white letters
+      // Outline: always white, except when the letters are white (every channel within 5 of 255): then the outline is black
+      const lettersNearWhite = hasInk && Math.max(255 - ir, 255 - ig, 255 - ib) < 5;
+      const outlineV = lettersNearWhite ? 0 : 255;
       const outlineLike = (q) => {
         const o = q * 4;
         const wr = d[o] - outlineV, wg = d[o + 1] - outlineV, wb = d[o + 2] - outlineV;
