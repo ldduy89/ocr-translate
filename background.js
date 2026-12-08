@@ -391,7 +391,7 @@ Find every block of readable text.
 1. MERGE: Adjacent or closely positioned dialogue lines/segments that share the SAME font size MUST be merged into ONE single object with a combined bounding box (never split consecutive lines of the same font size that sit close together).
 2. SPLIT: Adjacent lines or segments that have DIFFERENT font sizes MUST be split into separate independent objects - never merge different font sizes even if they are right next to each other.
 For each block return:
-- "original": the exact text as written, in its original language, with line breaks replaced by spaces.
+- "original": the exact text as written, in its original language, word for word and character for character, with the same punctuation and capitalization. Where the text is printed on separate lines, put a \\n (backslash and n, the JSON newline) at each line break so the line structure is kept; do not join the lines with spaces.
 - "translated": ${translationStyle(target)}
 - "addBackgroundColor": the exact hex colour of the background directly behind the text: the fill of the bubble or box, or the artwork colour under the text when there is no bubble (e.g. "#ffffff"). Read it from the background, not from the letters.
 - "fillColor": the exact hex colour of the letters themselves (e.g. "#000000").
@@ -402,12 +402,15 @@ For each block return:
   Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
 - "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
-- "font": Estimated font size and family in "<size> <FontName>" format (default to "WildWords" for standard dialogue, e.g., "25 WildWords"). <size> is on the SAME 0-1000 scale as the boxes: the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a fraction of the image height, where 1000 = the full height of the image. Do NOT give pixels. Example: letters 50px tall in a 2000px-tall image -> "25 WildWords".
+- "fontSize": the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a plain number on the SAME 0-1000 scale as the boxes, where 1000 = the full height of the image. Only the number, no unit, no font name. Example: letters 50px tall in a 2000px-tall image -> 25.
+- "wordGap": the horizontal space between two neighbouring words on the same line of this block, as a plain number on the same 0-1000 scale as the boxes. Use the widest space between words in the block. Use 0 when the block has only one word.
+- "lineSpacing": the distance from the top of one line of text to the top of the next line, as a plain number on the same 0-1000 scale. Use 0 when the block has only one line.
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
-Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
+- "lines": the number of printed text lines in this block, as an integer (1 for a single line, 2 for two lines, and so on). Count the lines of the text exactly as printed.
+Only translate dialogue, narration and caption text. Do not return a block for text that has no meaning on its own: punctuation or dots only (..., !, ?), or filler interjections such as Ah, Uh, Um, Oh, Hmm, Huh, Ha, Haha when they are not part of a real sentence. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
 You MUST ALWAYS return the JSON, even when the image is blank or has no text at all: in that case return {"blocks":[]}. Never answer with an empty reply or plain text.
-Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"25 WildWords","angle":0,"rotation":0}]}`;
+Return ONLY JSON in this form: {"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","fontSize":25,"wordGap":0,"lineSpacing":0,"angle":0,"rotation":0,"lines":1}]}`;
 
   const body = JSON.stringify({
     contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: base64 } }] }],
@@ -479,16 +482,6 @@ function linePitch(b, raw) {
   return pitch >= 6 ? Math.round(pitch) : null;
 }
 
-// Convert Gemini's font_size (0-1000 scale of image height) to px. Return null if the value is unreasonable.
-function fontPxFrom(b, H) {
-  // "25 WildWords": the size is on the 0-1000 scale of the image (piece) height -> exact px = size / 1000 * H
-  const fm = /^\s*([\d.]+)/.exec(String(b.font || ''));
-  const f = fm ? Number(fm[1]) : Number(b.font_size);
-  if (!Number.isFinite(f) || f <= 0 || f > 400) return null;
-  const px = (f / 1000) * H;
-  return px >= 5 && px <= H ? px : null;
-}
-
 // Tight box around the real text strokes: enclose the pixels inside the Gemini box that differ clearly from the background color.
 // The Gemini box is usually wider than the text, so measuring directly on the image gives a more accurate original text size.
 function inkBounds(data, W, raw, bg) {
@@ -555,6 +548,7 @@ function mergeTwoItems(top, bot) {
     fromBubble: !!(top.fromBubble || bot.fromBubble),
     shape: top.shape === 'ellipse' || bot.shape === 'ellipse' ? 'ellipse' : 'rect',
     linePx: avg(top.linePx, bot.linePx),
+    lines: (top.lines || 0) + (bot.lines || 0) || null,
     fontPx: avg(top.fontPx, bot.fontPx),
     inkBox: union(top.inkBox, bot.inkBox),
     bubbleRect: union(top.bubbleRect, bot.bubbleRect),
@@ -845,7 +839,20 @@ function pxArr(r, dy = 0) {
   return [Math.round(r.x0), Math.round(r.y0 + dy), Math.round(r.x1), Math.round(r.y1 + dy)];
 }
 
+// Blocks with no meaning on their own: punctuation only, or filler interjections (Ah, Uh, Um, ...)
+const FILLER_WORDS = new Set(['ah', 'ahh', 'uh', 'uhm', 'um', 'umm', 'oh', 'ooh', 'eh', 'hm', 'hmm', 'mm', 'mmm', 'huh', 'ha', 'haha', 'hehe', 'hah', 'heh', 'ugh']);
+function isMeaningless(b) {
+  const words = String(b.original || '').toLowerCase().normalize('NFC')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return true; // punctuation only, or empty
+  return words.every((w) => FILLER_WORDS.has(w));
+}
+
 function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
+  if (isMeaningless(b)) {
+    console.log('[FILTER] bỏ khối không có nghĩa:', b.original);
+    return null;
+  }
   const y0lim = clipY ? clipY.y0 : 0;
   const y1lim = clipY ? clipY.y1 : H;
   const area = (r) => Math.max(1, (r.x1 - r.x0) * (r.y1 - r.y0));
@@ -868,7 +875,7 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
         y1: Math.min(y1lim, bubble.y1),
       };
     }
-    bg = ringDominantColor(data, W, H, raw); // the bubble around the text, not the letters
+    bg = dominantColor(data, W, Math.floor(box.x0), Math.floor(box.y0), Math.ceil(box.x1), Math.ceil(box.y1)); // inside the drawn frame (the area that gets covered)
     fromBubble = true;
   } else {
     const r = analyzeBox(data, W, H, raw);
@@ -898,7 +905,15 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   const ellipse = fromBubble && shapeOf(b) === 'ellipse';
   const finalBg = gemBg || { r: 255, g: 255, b: 255, dark: false };
   const geminiText = /^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : '#000000';
-  const fontPx0 = fontPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H); // exact font px from Gemini's 0-1000 size
+  // Text is searched inside the bubble (shrunk by 10% so its outline is not counted), because the bubble interior is clean.
+  // The box found by inkBounds can run out onto the artwork, so it is only used when there is no bubble.
+  let searchBox = ink || raw;
+  if (bubble && area(bubble) <= area(raw) * 40) {
+    const bw = bubble.x1 - bubble.x0, bh = bubble.y1 - bubble.y0;
+    searchBox = { x0: bubble.x0 + bw * 0.1, x1: bubble.x1 - bw * 0.1, y0: bubble.y0 + bh * 0.1, y1: bubble.y1 - bh * 0.1 };
+  }
+  const meas = measureTextAround(data, W, H, searchBox, bg, fromBubble && shapeOf(b) === 'ellipse'); // font size and text colours measured on the image
+  const fontPx0 = fontPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H); // font size from Gemini
   const edgeCheck = checkBoxEdges(data, W, H, raw, b.fillColor, fontPx0);
   if (edgeCheck) {
     // snap the box onto the letters found by the scan (inclusive pixels -> +1 for the far edges)
@@ -911,17 +926,26 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
     if (r.x1 - r.x0 >= 4 && r.y1 - r.y0 >= 4) raw = r;
     console.log('[CHECK] khung Gemini', b.original, { fontPx: fontPx0, stop: edgeCheck.stop, gap: edgeCheck.gap }, edgeCheck, '-> khung đã chỉnh', raw);
   }
+  const spacingPx = lineSpacingPx(b, clipY ? clipY.y1 - clipY.y0 : H);
+  const lineHeight = spacingPx != null ? Math.round(spacingPx) : (meas ? Math.round(meas.span / meas.lines) : linePitch(b, ink || box));
+  b.fontPx = fontPx0 != null ? Math.round(fontPx0 * 10) / 10 : null;
+  b.lineHeight = lineHeight;
+  b.textColors = meas ? meas.colors : [];
+  b.measuredLines = meas ? meas.lines : null;
+  b.measuredFrom = meas ? meas.from : null;
   return {
     // the drawn box is the text box from Gemini (no bubble box), with no gap around the text
     box: { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 }, conf: 100, original: b.original || '', translated: b.translated, raw,
     tight: true,
     fromBubble, shape: 'rect', // only square boxes
     bg: finalBg, // Gemini's background colour
-    textHex: readableTextHex(geminiText, finalBg, b.original), // Gemini's letter colour, switched to black/white if it blends into the background
+    textHex: readableTextHex(meas && meas.colors.length ? meas.colors[0].hex : geminiText, finalBg, b.original),
+    textColors: meas ? meas.colors : [], // every text colour found, with its share of the ink // Gemini's letter colour, switched to black/white if it blends into the background
     // rotation: turn of the text block (degrees); angle: skew/tilt (degrees). Both default to 0.
     rotation: Number.isFinite(Number(b.rotation)) ? Number(b.rotation) : 0,
     angle: Number.isFinite(Number(b.angle)) ? Number(b.angle) : 0,
-    linePx: linePitch(b, ink || box),
+    lines: Number.isFinite(Number(b.lines)) && Number(b.lines) >= 1 ? Math.round(Number(b.lines)) : null,
+    linePx: lineHeight,
     // Gemini's font_size is relative to the height of the image piece being sent (for a tall image, the piece, not the whole image)
     fontPx: fontPx0,
     inkBox: ink ? { x0: ink.x0, y0: ink.y0, x1: ink.x1, y1: ink.y1 } : null,
@@ -929,6 +953,109 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   };
 }
 
+// Font size from Gemini: fontSize is a number on the 0-1000 scale of the image (piece) height -> px = fontSize / 1000 * H
+function fontPxFrom(b, H) {
+  const f = Number(b.fontSize);
+  if (!Number.isFinite(f) || f <= 0 || f > 400) return null;
+  const px = (f / 1000) * H;
+  return px >= 5 && px <= H ? px : null;
+}
+// Line spacing from Gemini: lineSpacing on the same 0-1000 scale -> px between the tops of two lines
+function lineSpacingPx(b, H) {
+  const f = Number(b.lineSpacing);
+  if (!Number.isFinite(f) || f <= 0 || f > 400) return null;
+  const px = (f / 1000) * H;
+  return px >= 6 && px <= H ? px : null;
+}
+
+// ---------- Measure the text itself: font size from the cap height, and the text colours ----------
+// The text is found as the ink (pixels clearly different from the background) inside the box, and the lines are the runs of rows
+// that contain ink. The colours and the line height come from here; the font size comes from Gemini.
+const CAP_RATIO = 0.7;  // cap height / font size. The font is unknown, so this is an estimate for comic lettering
+const INK_DIFF = 200;   // same threshold as inkBounds: a pixel is ink when it differs from the background by more than this
+function rgbToHex(c) {
+  return '#' + [c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
+}
+function measureText(data, W, H, box, bg, ellipse = false) {
+  // ellipse: only pixels inside the ellipse inscribed in the box are used (a round bubble's outline lies outside it)
+  const ecx = (box.x0 + box.x1) / 2, ecy = (box.y0 + box.y1) / 2;
+  const erx = (box.x1 - box.x0) / 2, ery = (box.y1 - box.y0) / 2;
+  const x0 = Math.max(0, Math.floor(box.x0)), x1 = Math.min(W, Math.ceil(box.x1));
+  const y0 = Math.max(0, Math.floor(box.y0)), y1 = Math.min(H, Math.ceil(box.y1));
+  const w = x1 - x0, h = y1 - y0;
+  if (w < 4 || h < 4 || !bg) return null;
+  const isInk = new Uint8Array(w * h);
+  const rowCount = new Uint16Array(h);
+  let total = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (ellipse) {
+        const ex = (x0 + x + 0.5 - ecx) / erx, ey = (y0 + y + 0.5 - ecy) / ery;
+        if (ex * ex + ey * ey > 1) continue;
+      }
+      const o = ((y0 + y) * W + (x0 + x)) * 4;
+      if (Math.abs(data[o] - bg.r) + Math.abs(data[o + 1] - bg.g) + Math.abs(data[o + 2] - bg.b) > INK_DIFF) {
+        isInk[y * w + x] = 1;
+        rowCount[y]++;
+        total++;
+      }
+    }
+  }
+  if (!total) return null;
+  // Text lines = runs of rows that contain ink (at least 2 pixels, run at least 3 rows high, so single specks are ignored)
+  const runs = [];
+  let start = -1;
+  for (let y = 0; y <= h; y++) {
+    const on = y < h && rowCount[y] >= 2;
+    if (on && start < 0) start = y;
+    if (!on && start >= 0) {
+      if (y - start >= 3) runs.push([start, y - 1]);
+      start = -1;
+    }
+  }
+  if (!runs.length) return null;
+  const heights = runs.map(([a, b]) => b - a + 1).sort((p, q) => p - q);
+  const capPx = heights[Math.floor(heights.length / 2)]; // median line height = cap height
+  // Colours of the ink pixels: quantize, then merge close colours; keep groups with at least 5% of the ink
+  const bins = new Map();
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!isInk[y * w + x]) continue;
+      const o = ((y0 + y) * W + (x0 + x)) * 4;
+      const key = ((data[o] >> 4) << 8) | ((data[o + 1] >> 4) << 4) | (data[o + 2] >> 4);
+      const e = bins.get(key);
+      if (e) { e.n++; e.r += data[o]; e.g += data[o + 1]; e.b += data[o + 2]; }
+      else bins.set(key, { n: 1, r: data[o], g: data[o + 1], b: data[o + 2] });
+    }
+  }
+  const groups = [];
+  for (const e of [...bins.values()].sort((p, q) => q.n - p.n)) {
+    const c = { r: e.r / e.n, g: e.g / e.n, b: e.b / e.n, n: e.n };
+    const g = groups.find((gr) => Math.abs(gr.r - c.r) + Math.abs(gr.g - c.g) + Math.abs(gr.b - c.b) < 60);
+    if (!g) { groups.push(c); continue; }
+    const t = g.n + c.n;
+    g.r = (g.r * g.n + c.r * c.n) / t;
+    g.g = (g.g * g.n + c.g * c.n) / t;
+    g.b = (g.b * g.n + c.b * c.n) / t;
+    g.n = t;
+  }
+  const colors = groups
+    .filter((g) => g.n / total >= 0.05)
+    .slice(0, 4)
+    .map((g) => ({ hex: rgbToHex(g), share: Math.round((g.n / total) * 100) }));
+  const span = runs[runs.length - 1][1] - runs[0][0] + 1;
+  return { capPx, fontPx: capPx / CAP_RATIO, lines: runs.length, span, colors };
+}
+
+// Same as measureText, but when the box has no text under it, the box is doubled (same centre, twice the width and height) and measured again
+function measureTextAround(data, W, H, box, bg, ellipse = false) {
+  const m = measureText(data, W, H, box, bg, ellipse);
+  if (m) return { ...m, from: 'khung' };
+  const cx = (box.x0 + box.x1) / 2, cy = (box.y0 + box.y1) / 2;
+  const hw = box.x1 - box.x0, hh = box.y1 - box.y0;
+  const m2 = measureText(data, W, H, { x0: cx - hw, x1: cx + hw, y0: cy - hh, y1: cy + hh }, bg, ellipse);
+  return m2 ? { ...m2, from: 'khung x2' } : null;
+}
 // Shape: prefer the shape field. If it is missing or invalid, take the
 // 'ellipse'/'rect' value the model accidentally put in the coordinate array. If neither exists, return '' (process as normal).
 function shapeOf(b) {
@@ -1140,7 +1267,7 @@ For each image, find every block of readable text.
 1. MERGE: Adjacent or closely positioned dialogue lines/segments that share the SAME font size MUST be merged into ONE single object with a combined bounding box (never split consecutive lines of the same font size that sit close together).
 2. SPLIT: Adjacent lines or segments that have DIFFERENT font sizes MUST be split into separate independent objects - never merge different font sizes even if they are right next to each other.
 For each block return:
-- "original": the exact text as written, in its original language, with line breaks replaced by spaces.
+- "original": the exact text as written, in its original language, word for word and character for character, with the same punctuation and capitalization. Where the text is printed on separate lines, put a \\n (backslash and n, the JSON newline) at each line break so the line structure is kept; do not join the lines with spaces.
 - "translated": ${translationStyle(target)}
 - "addBackgroundColor": the exact hex colour of the background directly behind the text: the fill of the bubble or box, or the artwork colour under the text when there is no bubble (e.g. "#ffffff"). Read it from the background, not from the letters.
 - "fillColor": the exact hex colour of the letters themselves (e.g. "#000000").
@@ -1151,11 +1278,14 @@ For each block return:
   Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
 - "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
-- "font": Estimated font size and family in "<size> <FontName>" format (default to "WildWords" for standard dialogue, e.g., "25 WildWords"). <size> is on the SAME 0-1000 scale as the boxes: the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a fraction of the image height, where 1000 = the full height of the image. Do NOT give pixels. Example: letters 50px tall in a 2000px-tall image -> "25 WildWords".
+- "fontSize": the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a plain number on the SAME 0-1000 scale as the boxes, where 1000 = the full height of the image. Only the number, no unit, no font name. Example: letters 50px tall in a 2000px-tall image -> 25.
+- "wordGap": the horizontal space between two neighbouring words on the same line of this block, as a plain number on the same 0-1000 scale as the boxes. Use the widest space between words in the block. Use 0 when the block has only one word.
+- "lineSpacing": the distance from the top of one line of text to the top of the next line, as a plain number on the same 0-1000 scale. Use 0 when the block has only one line.
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
-Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all. Never mix blocks between images.
-Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"25 WildWords","angle":0,"rotation":0}]}]}
+- "lines": the number of printed text lines in this block, as an integer (1 for a single line, 2 for two lines, and so on). Count the lines of the text exactly as printed.
+Only translate dialogue, narration and caption text. Do not return a block for text that has no meaning on its own: punctuation or dots only (..., !, ?), or filler interjections such as Ah, Uh, Um, Oh, Hmm, Huh, Ha, Haha when they are not part of a real sentence. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all. Never mix blocks between images.
+Return ONLY JSON in this form: {"images":[{"index":0,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","fontSize":25,"wordGap":0,"lineSpacing":0,"angle":0,"rotation":0,"lines":1}]}]}
 Use the same index number as the "Image N" label. Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific image shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks. This keeps every block attached to the right image.
 For EVERY image you MUST also return these two fields before its blocks, never leave them out: "color": the dominant colour of that image in 1-3 words (e.g. "plain white", "black", "pink room artwork", "mixed colour artwork"); "blank": true ONLY if the image has no readable text and no artwork at all (a plain white, black or single-colour gutter or empty space), otherwise false. An image with "blank": true MUST have an empty "blocks" array.
@@ -1378,7 +1508,15 @@ Many consecutive images may contain no text at all (just artwork or empty space)
     console.log(blocks.map((b) => ({
       originalText: b.original,
       text: b.translated,
-      font: b.font,
+      fontSize: b.fontSize,
+      wordGap: b.wordGap,
+      lineSpacing: b.lineSpacing,
+      lines: b.lines,
+      fontPx: b.fontPx,
+      lineHeight: b.lineHeight,
+      textColors: b.textColors,
+      measuredLines: b.measuredLines,
+      measuredFrom: b.measuredFrom,
       angle: b.angle,
       rotation: b.rotation,
       box_2d: b.box_2d,
@@ -1419,76 +1557,12 @@ function dominantColor(data, W, x0, y0, x1, y1) {
   return { r, g, b, dark: 0.299 * r + 0.587 * g + 0.114 * b < 128, frac: best.n / Math.max(1, total) };
 }
 
-// Background colour from a ring just OUTSIDE a text box (the bubble around the letters).
-// Inside a tight text box the letters can be the most common colour, so the ring is used instead.
-function ringDominantColor(data, W, H, b) {
-  const pad = Math.max(4, Math.round(Math.min(b.x1 - b.x0, b.y1 - b.y0) * 0.25));
-  const X0 = Math.max(0, Math.floor(b.x0) - pad), Y0 = Math.max(0, Math.floor(b.y0) - pad);
-  const X1 = Math.min(W, Math.ceil(b.x1) + pad), Y1 = Math.min(H, Math.ceil(b.y1) + pad);
-  const hist = new Map();
-  let total = 0;
-  for (let y = Y0; y < Y1; y += 2) {
-    for (let x = X0; x < X1; x += 2) {
-      if (x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1) continue; // skip the box itself
-      total++;
-      const o = (y * W + x) * 4;
-      const key = ((data[o] >> 3) << 10) | ((data[o + 1] >> 3) << 5) | (data[o + 2] >> 3);
-      const e = hist.get(key);
-      if (e) { e.n++; e.r += data[o]; e.g += data[o + 1]; e.b += data[o + 2]; }
-      else hist.set(key, { n: 1, r: data[o], g: data[o + 1], b: data[o + 2] });
-    }
-  }
-  let best = null;
-  for (const e of hist.values()) if (!best || e.n > best.n) best = e;
-  if (!best) return dominantColor(data, W, b.x0, b.y0, b.x1, b.y1);
-  const r = Math.round(best.r / best.n), g = Math.round(best.g / best.n), bl = Math.round(best.b / best.n);
-  return { r, g, b: bl, dark: 0.299 * r + 0.587 * g + 0.114 * bl < 128, frac: best.n / Math.max(1, total) };
-}
-
-// Extend each edge of the box outward while the adjacent row/column is still bubble background color,
-// so the box covers the whole bubble instead of only the text (Gemini often returns a box that is slightly small or off)
-function snapToBubble(data, W, H, box, bg) {
-  const isBg = (x, y) => {
-    const o = (y * W + x) * 4;
-    return Math.abs(data[o] - bg.r) + Math.abs(data[o + 1] - bg.g) + Math.abs(data[o + 2] - bg.b) < 60;
-  };
-  const rowFrac = (y, x0, x1) => {
-    let n = 0;
-    for (let x = x0; x < x1; x++) if (isBg(x, y)) n++;
-    return n / Math.max(1, x1 - x0);
-  };
-  const colFrac = (x, y0, y1) => {
-    let n = 0;
-    for (let y = y0; y < y1; y++) if (isBg(x, y)) n++;
-    return n / Math.max(1, y1 - y0);
-  };
-  const w = box.x1 - box.x0, h = box.y1 - box.y0;
-  // Wide extension limit; stop at the black gap between bubbles so it does not spill into other boxes
-  const grow = Math.min(600, Math.max(200, Math.round(0.8 * Math.max(w, h))));
-  const L = Math.max(0, box.x0 - grow), R = Math.min(W, box.x1 + grow);
-  const T = Math.max(0, box.y0 - grow), B = Math.min(H, box.y1 + grow);
-  const out = { ...box };
-  const TH = 0.15; // a row with dense text still has many background-colored pixels; the black gap outside a bubble is nearly 0
-  while (out.y0 - 1 >= T && rowFrac(out.y0 - 1, out.x0, out.x1) >= TH) out.y0--;
-  while (out.y1 + 1 <= B - 1 && rowFrac(out.y1, out.x0, out.x1) >= TH) out.y1++;
-  while (out.x0 - 1 >= L && colFrac(out.x0 - 1, out.y0, out.y1) >= TH) out.x0--;
-  while (out.x1 + 1 <= R - 1 && colFrac(out.x1, out.y0, out.y1) >= TH) out.x1++;
-  // Pull back edges that lie entirely on the black gap (Gemini drew the box too generously)
-  while (out.y1 - out.y0 > 8 && rowFrac(out.y1 - 1, out.x0, out.x1) === 0) out.y1--;
-  while (out.y1 - out.y0 > 8 && rowFrac(out.y0, out.x0, out.x1) === 0) out.y0++;
-  while (out.x1 - out.x0 > 8 && colFrac(out.x1 - 1, out.y0, out.y1) === 0) out.x1--;
-  while (out.x1 - out.x0 > 8 && colFrac(out.x0, out.y0, out.y1) === 0) out.x0++;
-  return out;
-}
-
 // From the Gemini box (converted to pixel coordinates) -> aligned box + background color
 function analyzeBox(data, W, H, box) {
   const x0 = Math.max(0, Math.floor(box.x0)), y0 = Math.max(0, Math.floor(box.y0));
   const x1 = Math.min(W, Math.ceil(box.x1)), y1 = Math.min(H, Math.ceil(box.y1));
-  const bg = ringDominantColor(data, W, H, { x0, y0, x1, y1 }); // the bubble around the text, not the letters
-  // A dark background is usually the black gap between comic panels: do not extend, to avoid swallowing artwork
-  const snapped = bg.dark ? { x0, y0, x1, y1 } : snapToBubble(data, W, H, { x0, y0, x1, y1 }, bg);
-  return { box: snapped, bg };
+  const bg = dominantColor(data, W, x0, y0, x1, y1); // inside the box only
+  return { box: { x0, y0, x1, y1 }, bg };
 }
 
 // ---------- Tall image: split into equal pieces, each piece no larger than the limit ----------
@@ -1789,7 +1863,7 @@ For each piece, find every block of readable text in THAT piece only.
 1. MERGE: Adjacent or closely positioned dialogue lines/segments that share the SAME font size MUST be merged into ONE single object with a combined bounding box (never split consecutive lines of the same font size that sit close together).
 2. SPLIT: Adjacent lines or segments that have DIFFERENT font sizes MUST be split into separate independent objects - never merge different font sizes even if they are right next to each other.
 For each block return:
-- "original": the exact text as written, in its original language, with line breaks replaced by spaces.
+- "original": the exact text as written, in its original language, word for word and character for character, with the same punctuation and capitalization. Where the text is printed on separate lines, put a \\n (backslash and n, the JSON newline) at each line break so the line structure is kept; do not join the lines with spaces.
 - "translated": ${translationStyle(target)}
 - "addBackgroundColor": the exact hex colour of the background directly behind the text: the fill of the bubble or box, or the artwork colour under the text when there is no bubble (e.g. "#ffffff"). Read it from the background, not from the letters.
 - "fillColor": the exact hex colour of the letters themselves (e.g. "#000000").
@@ -1800,11 +1874,14 @@ For each block return:
   Never include the bubble tail/pointer, other bubbles, or surrounding artwork. For a rectangular box or caption, the vertical edges must hug the text: ymin just above the top of the first line, ymax just below the bottom of the last line, and do not extend further down over the artwork. Check the height against the number of lines: a box with one or two lines of text is not as tall as a box with four.
 - "text_box": [ymin, xmin, ymax, xmax] of the printed text lines, same 0-1000 normalization. It must cover ALL the text completely: ymin at the top of the first line, ymax at the bottom of the last line, xmin at the leftmost letter of the widest line, and xmax at the rightmost letter or punctuation of the widest line. Measure the widest line to its last character and never cut off a letter at either side.
 - "shape": "ellipse" only if the bubble is round, oval, cloud-like or spiky; "rect" for rectangular/square boxes and for text with no bubble.
-- "font": Estimated font size and family in "<size> <FontName>" format (default to "WildWords" for standard dialogue, e.g., "25 WildWords"). <size> is on the SAME 0-1000 scale as the boxes: the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a fraction of the image height, where 1000 = the full height of the image. Do NOT give pixels. Example: letters 50px tall in a 2000px-tall image -> "25 WildWords".
+- "fontSize": the height of one line of text (from the top of the tallest letter to the bottom of the lowest letter of one line) as a plain number on the SAME 0-1000 scale as the boxes, where 1000 = the full height of the image. Only the number, no unit, no font name. Example: letters 50px tall in a 2000px-tall image -> 25.
+- "wordGap": the horizontal space between two neighbouring words on the same line of this block, as a plain number on the same 0-1000 scale as the boxes. Use the widest space between words in the block. Use 0 when the block has only one word.
+- "lineSpacing": the distance from the top of one line of text to the top of the next line, as a plain number on the same 0-1000 scale. Use 0 when the block has only one line.
 - "angle": Skew/tilt angle of the text block in degrees, default 0.
 - "rotation": Rotation angle of the text block in degrees, default 0.
-Only translate dialogue, narration and caption text. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
-Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","font":"25 WildWords","angle":0,"rotation":0}]}]}
+- "lines": the number of printed text lines in this block, as an integer (1 for a single line, 2 for two lines, and so on). Count the lines of the text exactly as printed.
+Only translate dialogue, narration and caption text. Do not return a block for text that has no meaning on its own: punctuation or dots only (..., !, ?), or filler interjections such as Ah, Uh, Um, Oh, Hmm, Huh, Ha, Haha when they are not part of a real sentence. SKIP all sound effects and onomatopoeia (stylized or hand-lettered words for noises, ambient sounds, heartbeats, whispering, footsteps, impacts, laughter or crying sounds, etc., e.g. "ドキドキ", "ざわざわ", "BAM", "thump", "bisbis"), as well as isolated interjections or mimetic words that only describe the scene rather than being spoken or narrated. Do not return a block for them at all.
+Return ONLY JSON in this form: {"images":[{"index":7,"summary":"...","color":"plain white","blank":false,"blocks":[{"original":"...","translated":"...","addBackgroundColor":"#ffffff","fillColor":"#000000","bubble_box":[0,0,0,0],"text_box":[0,0,0,0],"shape":"ellipse","fontSize":25,"wordGap":0,"lineSpacing":0,"angle":0,"rotation":0,"lines":1}]}]}
 Use the same number as the "Image N" label, as a number (for example 7). Return exactly one entry per label, in the same order, and never skip a label.
 In "summary", write 3-8 words describing what THAT specific piece shows (e.g. "woman at a desk, no text"), BEFORE listing its blocks.
 For EVERY piece you MUST also return these two fields before its blocks, never leave them out: "color": the dominant colour of that piece in 1-3 words (e.g. "plain white", "black", "pink room artwork", "mixed colour artwork"); "blank": true ONLY if the piece has no readable text and no artwork at all (a plain white, black or single-colour gutter or empty space), otherwise false. A piece with "blank": true MUST have an empty "blocks" array.

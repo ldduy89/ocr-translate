@@ -1072,6 +1072,9 @@
   // and touches the letters. The rest of the frame is left as it is.
   // false: the previous erase, which fills the letters from the pixels around them.
   const ERASE_ROW_FILL = false;
+  // true: the colour used to paint over the letters may be found OUTSIDE the frame too (the search for the background colour goes out to
+  // `range` px past the frame edge). Only pixels inside the frame are ever painted. false: the colour is taken from inside the frame (+3 px ring) only.
+  const ERASE_COLOUR_OUTSIDE = true;
 
   // Erase the letters inside each text box: pixels far from the box background are letters;
   // they are filled by relaxing toward the surrounding pixels, so shading and borders outside the letters stay.
@@ -1083,8 +1086,10 @@
       const x1 = Math.min(W, Math.ceil(b.x1)), y1 = Math.min(H, Math.ceil(b.y1));
       if (x1 - x0 < 2 || y1 - y0 < 2) continue;
       const pad = 3; // ring used for the boundary values
-      const rx0 = Math.max(0, x0 - pad), ry0 = Math.max(0, y0 - pad);
-      const rx1 = Math.min(W, x1 + pad), ry1 = Math.min(H, y1 + pad);
+      // Search margin: the colour search may go `ext` px outside the frame (the same distance as the outline search `range` below)
+      const ext = ERASE_ROW_FILL || !ERASE_COLOUR_OUTSIDE ? 0 : Math.max(12, Math.min(80, Math.round((reg.grow || 2) * 4)));
+      const rx0 = Math.max(0, x0 - pad - ext), ry0 = Math.max(0, y0 - pad - ext);
+      const rx1 = Math.min(W, x1 + pad + ext), ry1 = Math.min(H, y1 + pad + ext);
       const rw = rx1 - rx0, rh = ry1 - ry0;
       const id = ctx.getImageData(rx0, ry0, rw, rh);
       const d = id.data;
@@ -1191,6 +1196,12 @@
           }
         }
       }
+      // The frame (fx*) and the area around it: ix* = the whole block used for the colour search
+      const fx0 = x0 - rx0, fx1 = x1 - rx0, fy0 = y0 - ry0, fy1 = y1 - ry0;
+      const ix0 = Math.max(0, fx0 - ext), ix1 = Math.min(rw, fx1 + ext), iy0 = Math.max(0, fy0 - ext), iy1 = Math.min(rh, fy1 + ext);
+      // the colour search may use the whole block (frame + margin); only the frame is written back at the end
+      const allowed = new Uint8Array(n);
+      for (let y = iy0; y < iy1; y++) for (let x = ix0; x < ix1; x++) allowed[y * rw + x] = 1;
       // Cover the outline. Starting from the letters, search outwards (up to `range` px) through the pixels that are white or the
       // letter colour (the outline and the letters). The first pixel that is neither is background: the search stops there and
       // that colour is what the erased pixels are filled from. If nothing else is found within the range, the fill stays white.
@@ -1198,7 +1209,6 @@
       // it keeps its pixels as boundary values.
       const grow = Math.max(1, Math.min(30, Math.round(reg.grow || 2)));
       const range = Math.max(12, Math.min(80, grow * 4));
-      const ix0 = x0 - rx0, ix1 = x1 - rx0, iy0 = y0 - ry0, iy1 = y1 - ry0;
       const dilateIn = (src, r) => { // square growth by r px, limited to the region
         const tmp = new Uint8Array(n), out = new Uint8Array(n);
         for (let y = iy0; y < iy1; y++) {
@@ -1210,7 +1220,7 @@
         for (let x = ix0; x < ix1; x++) {
           for (let y = iy0; y < iy1; y++) {
             const a = Math.max(iy0, y - r), b2 = Math.min(iy1 - 1, y + r);
-            for (let k = a; k <= b2; k++) if (tmp[k * rw + x]) { out[y * rw + x] = 1; break; }
+            for (let k = a; k <= b2; k++) if (tmp[k * rw + x]) { if (allowed[y * rw + x]) out[y * rw + x] = 1; break; }
           }
         }
         return out;
@@ -1237,7 +1247,7 @@
             const xx = x + dx, yy = y + dy;
             if (xx < ix0 || xx >= ix1 || yy < iy0 || yy >= iy1) continue;
             const q = yy * rw + xx;
-            if (dist[q] >= 0 || !outlineLike(q)) continue;
+            if (dist[q] >= 0 || !allowed[q] || !outlineLike(q)) continue;
             dist[q] = dist[i] + 1; mask[q] = 1; queue.push(q);
           }
         }
@@ -1306,7 +1316,11 @@
         }
         if (maxChange < 0.5) break;
       }
-      for (const i of todo) for (let c = 0; c < 3; c++) d[i * 4 + c] = Math.round(val[i * 3 + c]);
+      for (const i of todo) {
+        const x = i % rw, y = (i - x) / rw;
+        if (x < fx0 || x >= fx1 || y < fy0 || y >= fy1) continue; // outside the frame: used only to find the colour, never painted
+        for (let c = 0; c < 3; c++) d[i * 4 + c] = Math.round(val[i * 3 + c]);
+      }
       ctx.putImageData(id, rx0, ry0);
     }
   }
