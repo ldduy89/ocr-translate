@@ -733,6 +733,22 @@ function contrastRatio(a, b) {
   const l1 = relLuminance(a.r, a.g, a.b), l2 = relLuminance(b.r, b.g, b.b);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
+// Colour used to draw the translated text: the letter colour from Gemini (fillColor), unless a colour measured on the image is close to it
+// (within 60 in RGB distance), then that measured colour is used. Without fillColor, the most common measured colour is used.
+function drawTextHex(b, meas) {
+  const fill = hexRgb(b.fillColor);
+  const measured = meas && meas.colors ? meas.colors : [];
+  if (!fill) return measured.length ? measured[0].hex : '#000000';
+  let best = null;
+  for (const c of measured) {
+    const m = hexRgb(c.hex);
+    if (!m) continue;
+    const d = Math.hypot(m.r - fill.r, m.g - fill.g, m.b - fill.b);
+    if (best === null || d < best.d) best = { hex: c.hex, d };
+  }
+  return best && best.d <= 60 ? best.hex : b.fillColor;
+}
+
 function readableTextHex(textHex, bg, original) {
   const t = hexRgb(textHex);
   if (!t || !bg) return textHex;
@@ -748,6 +764,241 @@ function hexRgb(h) {
   const n = parseInt(h.slice(1), 16);
   const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
   return { r, g, b, dark: 0.299 * r + 0.587 * g + 0.114 * b < 128 };
+}
+
+// ---- Text region by grouping (ported from findColor_1.js) ----
+// Parameters: --text-tol 150, --gap 1, --min-cluster 10, --min-similar 15, --min-block-h 10, --min-block-w 10, --h-px 10, --small-px 10,
+// --gap2 = half the font size in px, never below 15 (set in buildItem). --small-px 10 (the small-block size, set in the code below). --min-group-h is not set, so the default of findColor_1.js (20) is used.
+const FC_TOL = 150;
+const FC_GAP = 1;
+const FC_MIN_CLUSTER = 10;
+const FC_MIN_SIMILAR = 15;
+const FC_MIN_BLOCK_H = 10;
+const FC_MIN_BLOCK_W = 10;
+const FC_H_PX = 10;
+const FC_SMALL_PX = 10;
+const FC_MIN_GROUP_H = 20;
+const FC_MAX_EXPAND = 5;
+const FC_EXTRA_EXPAND = 2;
+
+// Pixels of the frame {x0,y0,x1,y1} whose colour is within FC_TOL of target (Euclid in RGB)
+function fcPoints(data, W, H, frame, target) {
+  const left = Math.max(0, Math.floor(frame.x0)), top = Math.max(0, Math.floor(frame.y0));
+  const right = Math.min(W, Math.ceil(frame.x1)), bottom = Math.min(H, Math.ceil(frame.y1));
+  const tolSq = FC_TOL * FC_TOL;
+  const points = [];
+  for (let y = top; y < bottom; y++) {
+    for (let x = left; x < right; x++) {
+      const o = (y * W + x) * 4;
+      if (data[o + 3] === 0) continue;
+      const dr = data[o] - target.r, dg = data[o + 1] - target.g, db = data[o + 2] - target.b;
+      if (dr * dr + dg * dg + db * db <= tolSq) points.push({ x, y });
+    }
+  }
+  return points;
+}
+
+// Clusters: points at most eps px apart are joined (BFS on a grid). Clusters smaller than minSize are dropped.
+function fcCluster(points, eps, minSize) {
+  const eps2 = eps * eps;
+  const grid = new Map();
+  const keyOf = (cx, cy) => `${cx},${cy}`;
+  points.forEach((p, i) => {
+    const k = keyOf(Math.floor(p.x / eps), Math.floor(p.y / eps));
+    if (!grid.has(k)) grid.set(k, []);
+    grid.get(k).push(i);
+  });
+  const visited = new Uint8Array(points.length);
+  const clusters = [];
+  for (let i = 0; i < points.length; i++) {
+    if (visited[i]) continue;
+    visited[i] = 1;
+    const queue = [i];
+    const members = [];
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      const p = points[cur];
+      members.push(p);
+      const cx = Math.floor(p.x / eps), cy = Math.floor(p.y / eps);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const list = grid.get(keyOf(cx + dx, cy + dy));
+          if (!list) continue;
+          for (const j of list) {
+            if (visited[j]) continue;
+            const q = points[j];
+            const ddx = q.x - p.x, ddy = q.y - p.y;
+            if (ddx * ddx + ddy * ddy <= eps2) { visited[j] = 1; queue.push(j); }
+          }
+        }
+      }
+    }
+    if (members.length >= minSize) clusters.push(members);
+  }
+  clusters.sort((a, b) => b.length - a.length);
+  return clusters;
+}
+
+function fcBounds(points) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+const fcHeight = (b) => b.maxY - b.minY + 1;
+const fcWidth = (b) => b.maxX - b.minX + 1;
+const fcSmall = (blk) => fcWidth(blk.bounds) <= FC_SMALL_PX && fcHeight(blk.bounds) <= FC_SMALL_PX;
+const fcHeightSimilar = (a, b) => Math.abs(fcHeight(a) - fcHeight(b)) <= FC_H_PX;
+
+// Distance between two bounding boxes along the slower axis (0 when they touch or overlap)
+function fcBoxGap(a, b) {
+  const dx = Math.max(0, Math.max(a.minX, b.minX) - Math.min(a.maxX, b.maxX));
+  const dy = Math.max(0, Math.max(a.minY, b.minY) - Math.min(a.maxY, b.maxY));
+  return Math.max(dx, dy);
+}
+
+function fcUnionFind(n) {
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  return { find, union: (a, b) => { parent[find(a)] = find(b); } };
+}
+
+// Connected sets of blocks that are tall enough, close (fcBoxGap <= gap2) and of similar height; sets with at least FC_MIN_SIMILAR blocks
+function fcValidComponents(indices, blocks, gap2) {
+  const valid = indices.filter((i) => fcHeight(blocks[i].bounds) >= FC_MIN_BLOCK_H && fcWidth(blocks[i].bounds) >= FC_MIN_BLOCK_W);
+  const n = valid.length;
+  if (n < FC_MIN_SIMILAR) return [];
+  const uf = fcUnionFind(n);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const a = blocks[valid[i]].bounds, b = blocks[valid[j]].bounds;
+      if (fcHeightSimilar(a, b) && fcBoxGap(a, b) <= gap2) uf.union(i, j);
+    }
+  }
+  const comps = new Map();
+  for (let i = 0; i < n; i++) {
+    const root = uf.find(i);
+    if (!comps.has(root)) comps.set(root, []);
+    comps.get(root).push(valid[i]);
+  }
+  return [...comps.values()].filter((c) => c.length >= FC_MIN_SIMILAR);
+}
+
+// Groups of blocks (findColor_1.js mergeBlocks): link close blocks that are similar in height or one of them is small;
+// inside each link, take the core (similar-height blocks), attach the small blocks next to it, and keep groups tall enough.
+function fcMerge(blocks, gap2, minGroupH) {
+  const n = blocks.length;
+  const small = blocks.map(fcSmall);
+  const uf = fcUnionFind(n);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const a = blocks[i].bounds, b = blocks[j].bounds;
+      if (fcBoxGap(a, b) > gap2) continue;
+      if (small[i] || small[j] || fcHeightSimilar(a, b)) uf.union(i, j);
+    }
+  }
+  const compMap = new Map();
+  for (let i = 0; i < n; i++) {
+    const root = uf.find(i);
+    if (!compMap.has(root)) compMap.set(root, []);
+    compMap.get(root).push(i);
+  }
+  const claimed = new Set();
+  const groups = [];
+  for (const indices of compMap.values()) {
+    if (indices.length < 2) continue;
+    const nonSmall = indices.filter((i) => !small[i]);
+    for (const core of fcValidComponents(nonSmall, blocks, gap2)) {
+      if (core.some((i) => claimed.has(i))) continue;
+      const attached = [];
+      for (let k = 0; k < n; k++) {
+        if (!small[k] || claimed.has(k)) continue;
+        if (core.some((c) => fcBoxGap(blocks[k].bounds, blocks[c].bounds) <= gap2)) attached.push(k);
+      }
+      const members = [...core, ...attached];
+      const bounds = {
+        minX: Math.min(...members.map((i) => blocks[i].bounds.minX)),
+        minY: Math.min(...members.map((i) => blocks[i].bounds.minY)),
+        maxX: Math.max(...members.map((i) => blocks[i].bounds.maxX)),
+        maxY: Math.max(...members.map((i) => blocks[i].bounds.maxY)),
+      };
+      if (fcHeight(bounds) < minGroupH) continue;
+      members.forEach((i) => claimed.add(i));
+      groups.push({ bounds });
+    }
+  }
+  return fcMergeAdjacent(groups, gap2);
+}
+
+// Step 5 (findColor_4baac1.js mergeAdjacentGroups): groups that are adjacent (fcBoxGap <= gap2) and of similar height are merged,
+// chaining through union-find
+function fcMergeAdjacent(groups, gap2) {
+  const m = groups.length;
+  const uf = fcUnionFind(m);
+  for (let i = 0; i < m; i++) {
+    for (let j = i + 1; j < m; j++) {
+      const a = groups[i].bounds, b = groups[j].bounds;
+      if (fcBoxGap(a, b) <= gap2 && fcHeightSimilar(a, b)) uf.union(i, j);
+    }
+  }
+  const map = new Map();
+  for (let i = 0; i < m; i++) {
+    const root = uf.find(i);
+    if (!map.has(root)) map.set(root, []);
+    map.get(root).push(i);
+  }
+  return [...map.values()].map((list) => ({
+    bounds: {
+      minX: Math.min(...list.map((i) => groups[i].bounds.minX)),
+      minY: Math.min(...list.map((i) => groups[i].bounds.minY)),
+      maxX: Math.max(...list.map((i) => groups[i].bounds.maxX)),
+      maxY: Math.max(...list.map((i) => groups[i].bounds.maxY)),
+    },
+  }));
+}
+
+// Text bounds from findColor_1.js: scan the frame, double it while no block is found (at most FC_MAX_EXPAND times),
+// then always double FC_EXTRA_EXPAND more times, and merge the blocks. The group nearest to the centre of the Gemini box is the text.
+function findTextGroup(data, W, H, frame, target, gap2) {
+  const scan = (f) => {
+    const clusters = fcCluster(fcPoints(data, W, H, f, target), FC_GAP, FC_MIN_CLUSTER);
+    return clusters.map((members) => ({ bounds: fcBounds(members) }));
+  };
+  const doubleF = (f) => {
+    const cx = (f.x0 + f.x1) / 2, cy = (f.y0 + f.y1) / 2;
+    const w = (f.x1 - f.x0) * 2, h = (f.y1 - f.y0) * 2;
+    return { x0: cx - w / 2, y0: cy - h / 2, x1: cx + w / 2, y1: cy + h / 2 };
+  };
+  const coversImage = (f) => Math.floor(f.x0) <= 0 && Math.floor(f.y0) <= 0 && Math.ceil(f.x1) >= W && Math.ceil(f.y1) >= H;
+
+  let cur = { ...frame };
+  let blocks = scan(cur);
+  for (let i = 0; i < FC_MAX_EXPAND && blocks.length === 0 && !coversImage(cur); i++) {
+    cur = doubleF(cur);
+    blocks = scan(cur);
+  }
+  for (let i = 0; i < FC_EXTRA_EXPAND && !coversImage(cur); i++) {
+    cur = doubleF(cur);
+    blocks = scan(cur);
+  }
+
+  const groups = fcMerge(blocks, gap2, FC_MIN_GROUP_H);
+  if (groups.length === 0) return null;
+
+  const cx = (frame.x0 + frame.x1) / 2, cy = (frame.y0 + frame.y1) / 2;
+  const dist = (g) => {
+    const b = g.bounds;
+    const dx = Math.max(b.minX - cx, 0, cx - b.maxX);
+    const dy = Math.max(b.minY - cy, 0, cy - b.maxY);
+    return dx * dx + dy * dy;
+  };
+  groups.sort((a, b) => dist(a) - dist(b));
+  return groups[0].bounds;
 }
 
 // ---- Letter-bounds scan (ported from scan_white.js) ----
@@ -820,10 +1071,10 @@ function scanHorizontal(data, W, H, box, minY, maxY, dir, textColor, gap = SCAN_
 }
 
 // Returns {minX, maxX, minY, maxY} (inclusive pixels, any of them null when not found) or null when Gemini gave no valid letter colour.
-function checkBoxEdges(data, W, H, raw, hex, fontPx) {
+function checkBoxEdges(data, W, H, raw, hex, fontPx, wordGapPx = null) {
   const half = Number.isFinite(fontPx) && fontPx > 0 ? Math.max(5, Math.round(fontPx / 2)) : null; // half the font size
   const stop = half !== null ? half : SCAN_STOP; // stop = half the font size
-  const gap = half !== null ? half : SCAN_GAP;   // gap = half the font size
+  const gap = wordGapPx != null ? Math.max(15, Math.round(wordGapPx)) : SCAN_GAP;   // gap = the word gap in px, never below 15
   if (!/^#[0-9a-f]{6}$/i.test(hex || '')) return null;
   const textColor = [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
   const minY = scanVertical(data, W, H, raw, 'up', textColor, stop);
@@ -914,17 +1165,29 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
   }
   const meas = measureTextAround(data, W, H, searchBox, bg, fromBubble && shapeOf(b) === 'ellipse'); // font size and text colours measured on the image
   const fontPx0 = fontPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H); // font size from Gemini
-  const edgeCheck = checkBoxEdges(data, W, H, raw, b.fillColor, fontPx0);
-  if (edgeCheck) {
-    // snap the box onto the letters found by the scan (inclusive pixels -> +1 for the far edges)
-    const r = { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 };
-    if (edgeCheck.minY !== null) r.y0 = edgeCheck.minY;
-    if (edgeCheck.maxY !== null) r.y1 = edgeCheck.maxY + 1;
-    if (edgeCheck.minX !== null) r.x0 = edgeCheck.minX;
-    if (edgeCheck.maxX !== null) r.x1 = edgeCheck.maxX + 1;
-    r.x0 = Math.max(0, r.x0); r.y0 = Math.max(0, r.y0); r.x1 = Math.min(W, r.x1); r.y1 = Math.min(H, r.y1);
+  // Text region by grouping (findColor_1.js); the old edge scan is kept as the fallback when no group is found
+  const letterRgb = hexRgb(geminiText); // no fillColor: search with black
+  const gap2 = fontPx0 != null ? Math.max(15, Math.round(fontPx0 / 2)) : SCAN_GAP; // gap2 = half the font size, never below 15
+  const groupBounds = letterRgb
+    ? findTextGroup(data, W, H, { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 }, letterRgb, gap2)
+    : null;
+  if (groupBounds) {
+    const r = { x0: groupBounds.minX, y0: groupBounds.minY, x1: groupBounds.maxX + 1, y1: groupBounds.maxY + 1 };
     if (r.x1 - r.x0 >= 4 && r.y1 - r.y0 >= 4) raw = r;
-    console.log('[CHECK] khung Gemini', b.original, { fontPx: fontPx0, stop: edgeCheck.stop, gap: edgeCheck.gap }, edgeCheck, '-> khung đã chỉnh', raw);
+    console.log('[GROUP] ' + b.original, 'gap2', gap2, '-> khung', raw);
+  } else {
+    const edgeCheck = checkBoxEdges(data, W, H, raw, geminiText, fontPx0, wordGapPxFrom(b, clipY ? clipY.y1 - clipY.y0 : H));
+    if (edgeCheck) {
+      // snap the box onto the letters found by the scan (inclusive pixels -> +1 for the far edges)
+      const r = { x0: raw.x0, y0: raw.y0, x1: raw.x1, y1: raw.y1 };
+      if (edgeCheck.minY !== null) r.y0 = edgeCheck.minY;
+      if (edgeCheck.maxY !== null) r.y1 = edgeCheck.maxY + 1;
+      if (edgeCheck.minX !== null) r.x0 = edgeCheck.minX;
+      if (edgeCheck.maxX !== null) r.x1 = edgeCheck.maxX + 1;
+      r.x0 = Math.max(0, r.x0); r.y0 = Math.max(0, r.y0); r.x1 = Math.min(W, r.x1); r.y1 = Math.min(H, r.y1);
+      if (r.x1 - r.x0 >= 4 && r.y1 - r.y0 >= 4) raw = r;
+      console.log('[CHECK] khung Gemini', b.original, { fontPx: fontPx0, stop: edgeCheck.stop, gap: edgeCheck.gap }, edgeCheck, '-> khung đã chỉnh', raw);
+    }
   }
   const spacingPx = lineSpacingPx(b, clipY ? clipY.y1 - clipY.y0 : H);
   const lineHeight = spacingPx != null ? Math.round(spacingPx) : (meas ? Math.round(meas.span / meas.lines) : linePitch(b, ink || box));
@@ -939,7 +1202,7 @@ function buildItem(b, raw, bubble, data, W, H, clipY, strict) {
     tight: true,
     fromBubble, shape: 'rect', // only square boxes
     bg: finalBg, // Gemini's background colour
-    textHex: readableTextHex(meas && meas.colors.length ? meas.colors[0].hex : geminiText, finalBg, b.original),
+    textHex: readableTextHex(drawTextHex(b, meas), finalBg, b.original),
     textColors: meas ? meas.colors : [], // every text colour found, with its share of the ink // Gemini's letter colour, switched to black/white if it blends into the background
     // rotation: turn of the text block (degrees); angle: skew/tilt (degrees). Both default to 0.
     rotation: Number.isFinite(Number(b.rotation)) ? Number(b.rotation) : 0,
@@ -961,6 +1224,13 @@ function fontPxFrom(b, H) {
   if (Math.round(H * SEND_SCALE) <= 1000) return f >= 5 ? f : null;
   const px = (f / 1000) * H;
   return px >= 5 && px <= H ? px : null;
+}
+// Word gap from Gemini in px, same rule as fontPxFrom: wordGap is on the 0-1000 scale of the image height
+function wordGapPxFrom(b, H) {
+  const f = Number(b.wordGap);
+  if (!Number.isFinite(f) || f <= 0 || f > 400) return null;
+  if (Math.round(H * SEND_SCALE) <= 1000) return f;
+  return (f / 1000) * H;
 }
 // Line spacing from Gemini: lineSpacing on the same 0-1000 scale -> px between the tops of two lines
 function lineSpacingPx(b, H) {
@@ -1185,6 +1455,87 @@ function itemsFromBlocks(blocks, bitmap, strict) {
   return merged;
 }
 
+// ---- Relocate a text_box that has no letter colour around its centre ----
+// If no pixel of the letter colour (fillColor) lies within 2 x the font size of the centre of text_box, the box is doubled
+// around its centre and cut out. The crops are sent to Gemini in ONE request, which returns the text box inside each crop; the new box replaces text_box.
+const RELOCATE_TOL = 60;  // per-channel tolerance for "letter colour"
+
+async function relocateBlocks(apiKey, blocks, blob) {
+  if (!blocks || !blocks.length) return;
+  try {
+    const bmp = await createImageBitmap(blob);
+    const W = bmp.width, H = bmp.height;
+    const canvas = new OffscreenCanvas(W, H);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bmp, 0, 0);
+    bmp.close();
+    const data = ctx.getImageData(0, 0, W, H).data;
+
+    const todo = [];
+    for (const b of blocks) {
+      if (!b || !b.translated || !Array.isArray(b.text_box) || b.text_box.length !== 4) continue;
+      const c = hexRgb(/^#[0-9a-f]{6}$/i.test(b.fillColor || '') ? b.fillColor : '#000000'); // no fillColor: black
+      const nums = b.text_box.map(Number);
+      if (!c || nums.some((v) => !Number.isFinite(v))) continue;
+      const x0 = (nums[1] / 1000) * W, x1 = (nums[3] / 1000) * W;
+      const y0 = (nums[0] / 1000) * H, y1 = (nums[2] / 1000) * H;
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      // search a circle around the centre, radius = 2 x font size (font size from Gemini; fallback: the box height)
+      const fs = fontPxFrom(b, H);
+      const R = 2 * (fs != null ? fs : (y1 - y0));
+      let found = false;
+      for (let yy = Math.max(0, Math.floor(cy - R)); yy <= Math.min(H - 1, Math.ceil(cy + R)) && !found; yy++) {
+        for (let xx = Math.max(0, Math.floor(cx - R)); xx <= Math.min(W - 1, Math.ceil(cx + R)); xx++) {
+          if ((xx - cx) ** 2 + (yy - cy) ** 2 > R * R) continue;
+          if (scanIsNear(data, (yy * W + xx) * 4, [c.r, c.g, c.b], RELOCATE_TOL)) { found = true; break; }
+        }
+      }
+      if (!found) todo.push({ b, x0, y0, x1, y1, cx, cy });
+    }
+    if (!todo.length) return;
+
+    const crops = [];
+    for (const t of todo) {
+      const w = (t.x1 - t.x0) * 2, h = (t.y1 - t.y0) * 2;
+      const rx0 = Math.max(0, Math.floor(t.cx - w / 2)), ry0 = Math.max(0, Math.floor(t.cy - h / 2));
+      const rx1 = Math.min(W, Math.ceil(t.cx + w / 2)), ry1 = Math.min(H, Math.ceil(t.cy + h / 2));
+      const cw = rx1 - rx0, ch = ry1 - ry0;
+      if (cw < 4 || ch < 4) continue;
+      const cc = new OffscreenCanvas(cw, ch);
+      cc.getContext('2d').drawImage(canvas, rx0, ry0, cw, ch, 0, 0, cw, ch);
+      const cb = await cc.convertToBlob({ type: 'image/png' });
+      crops.push({ t, rx0, ry0, cw, ch, base64: bytesToBase64(new Uint8Array(await cb.arrayBuffer())) });
+    }
+    if (!crops.length) return;
+
+    const parts = [{ text: 'Each image below is a crop of a comic page around ONE text block. For each crop i, find the printed text letters inside it ' +
+      '(the tight box around the letters only, not the bubble or box) and return that box as [ymin, xmin, ymax, xmax], integers normalized 0-1000 ' +
+      'relative to that crop image. If a crop has no text, return null for its text_box. Return ONLY JSON: {"results":[{"index":0,"text_box":[0,0,0,0]}]}' }];
+    crops.forEach((c, i) => {
+      parts.push({ text: `Crop ${i}:` });
+      parts.push({ inline_data: { mime_type: 'image/png', data: c.base64 } });
+    });
+    const body = JSON.stringify({
+      contents: [{ parts }],
+      generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+    });
+    const res = await geminiRotate(apiKey, body, parseJsonText);
+    const list = res && Array.isArray(res.results) ? res.results : [];
+    for (const r of list) {
+      const c = crops[Number(r && r.index)];
+      if (!c || !Array.isArray(r.text_box) || r.text_box.length !== 4) continue;
+      const v = r.text_box.map(Number);
+      if (v.some((n) => !Number.isFinite(n))) continue;
+      const px0 = c.rx0 + (v[1] / 1000) * c.cw, px1 = c.rx0 + (v[3] / 1000) * c.cw;
+      const py0 = c.ry0 + (v[0] / 1000) * c.ch, py1 = c.ry0 + (v[2] / 1000) * c.ch;
+      c.t.b.text_box = [Math.round((py0 / H) * 1000), Math.round((px0 / W) * 1000), Math.round((py1 / H) * 1000), Math.round((px1 / W) * 1000)];
+      console.log('[RELOCATE] ' + c.t.b.original, '-> text_box', c.t.b.text_box);
+    }
+  } catch (err) {
+    console.warn('[RELOCATE] bỏ qua, lỗi:', err && err.message ? err.message : err);
+  }
+}
+
 // Image that is almost one color (black/white separator): no need to send to Gemini
 function isBlankBitmap(bmp) {
   const w = 256;
@@ -1342,6 +1693,7 @@ Many consecutive images may contain no text at all (just artwork or empty space)
     geminiReport.set(img.srcUrl, blocks);
     const bitmap = await createImageBitmap(img.blob);
     try {
+      await relocateBlocks(apiKey, blocks, img.blob); // boxes with no letter colour around them are located again
       let items = itemsFromBlocks(blocks, bitmap, round === LAST_ROUND); // strict check only in the last round
       console.log(`[OCR] vòng ${round}: ${blocks.length} khối -> vẽ ${items.length}`, img.srcUrl);
       if (items.length && !cancelCheck()) {
@@ -1993,6 +2345,7 @@ async function geminiTallBatch(imgs, apiKey, targetLang, onDone = null) {
             console.warn(`[BLANK] đoạn ${pc.label} được báo là trống nhưng có ${blocks.length} khối, gửi riêng`);
             blocks = await callGemini(apiKey, pc.base64, pc.mime, targetLang, pc.rec.img.srcUrl);
           }
+          await relocateBlocks(apiKey, blocks, pc.tile.blob);
           const its = await itemsFromTileLocal(blocks, pc.tile, pc.rec.W);
           pc.rec.raw.push(...blocks.map((b) => ({ ...b, _piece: pc.label }))); // after building, so the copies carry text_box_px
           pc.rec.all = pc.rec.all.concat(its);
